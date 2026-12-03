@@ -117,6 +117,7 @@ def record(scenario_name: str, today: str) -> dict:
     # this test is about the execution path, not the wording.
     with mock.patch.object(chat_prompt, "CHAT_SYSTEM_PROMPT", baseline.CHAT_SYSTEM_PROMPT), \
          mock.patch.object(chat_prompt, "_conversation_stance", baseline._conversation_stance), \
+         mock.patch.object(api, "_draft_calendar_context", lambda: ""), \
          mock.patch.object(api, "_anthropic_client", fake_client), \
          mock.patch.object(api, "_execute_chat_tool", fake_tool), \
          mock.patch.object(chat_guard, "SHARED_SECRET", ""):

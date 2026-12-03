@@ -124,6 +124,46 @@ def draft_cycle(league_id: str) -> dict:
     }
 
 
+_CALENDAR_TTL_SECONDS = 6 * 3600
+_CALENDAR_STALE_SECONDS = 48 * 3600
+_calendar_cache: dict | None = None
+
+
+def draft_calendar_context(league_id: str, now: float | None = None) -> str:
+    """One line of authoritative draft context for every chat turn.
+
+    Built from draft_cycle() and cached for 6 hours. If Sleeper can't be read,
+    a cached calendar up to 48 hours old is used and dated ("as of"). Beyond
+    that, the line says the calendar is unavailable and tells the assistant
+    to check before naming the next draft. It never guesses."""
+    import time as _time
+    from datetime import datetime, timezone
+    global _calendar_cache
+    now = _time.time() if now is None else now
+    if not (_calendar_cache and now - _calendar_cache["at"] < _CALENDAR_TTL_SECONDS):
+        try:
+            cyc = draft_cycle(league_id)
+        except Exception:  # noqa: BLE001
+            cyc = {"available": False}
+        if cyc.get("available") and cyc.get("next_rookie_draft"):
+            _calendar_cache = {"at": now, "cycle": cyc}
+    if not _calendar_cache or now - _calendar_cache["at"] > _CALENDAR_STALE_SECONDS:
+        return ("DRAFT CALENDAR: unavailable right now. Do not state which rookie draft is next, or treat any "
+                "pick as current, without checking get_pick_inventory or get_league_info.")
+    c = _calendar_cache["cycle"]
+    as_of = datetime.fromtimestamp(_calendar_cache["at"], timezone.utc).strftime("%Y-%m-%d")
+    done = ", ".join(c["completed_rookie_drafts"]) or "none"
+    return (f"DRAFT CALENDAR (from Sleeper, as of {as_of}): the next rookie draft is the "
+            f"{c['next_rookie_draft']} draft. Completed rookie drafts: {done}; picks from a completed draft no "
+            f"longer exist. Picks are named by the year of the draft they are used in. Tradeable draft seasons: "
+            f"{', '.join(c['tradeable_draft_seasons'])}.")
+
+
+def _reset_calendar_for_tests() -> None:
+    global _calendar_cache
+    _calendar_cache = None
+
+
 def _standings(rosters: list[dict]) -> dict[int, dict]:
     """Current record and league position, by roster_id.
 
