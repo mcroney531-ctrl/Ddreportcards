@@ -16,7 +16,7 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 STREAMLIT_ONLY = ("altair", "itsdangerous", "narwhals", "pyarrow", "pydeck", "streamlit", "toml")
-CORE_SHA = "cef3c3d2b7120825110235eb2c30b4f8dd9a0247"
+CORE_SHA = "6c4e7588a02f8058b45109bb44dee853bcaf442a"
 
 
 def _names(path):

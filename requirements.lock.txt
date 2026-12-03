@@ -44,7 +44,7 @@ distro==1.9.0
 docker==7.2.0
 docstring_parser==0.18.0
 durationpy==0.11
-dynasty-core @ git+https://github.com/mcroney531-ctrl/dynasty-core.git@cef3c3d2b7120825110235eb2c30b4f8dd9a0247
+dynasty-core @ git+https://github.com/mcroney531-ctrl/dynasty-core.git@6c4e7588a02f8058b45109bb44dee853bcaf442a
 fastapi==0.141.1
 fastuuid==0.14.0
 filelock==4.2.10

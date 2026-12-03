@@ -23,7 +23,7 @@ import scripts.check_dependency_versions as check_versions
 REQUIREMENTS_PATH = pathlib.Path(__file__).resolve().parent.parent / "requirements.txt"
 
 # Canonical dynasty-core commit pinned by this app (Stage 2C-7).
-CORE_SHA = "cef3c3d2b7120825110235eb2c30b4f8dd9a0247"
+CORE_SHA = "6c4e7588a02f8058b45109bb44dee853bcaf442a"
 
 EXPECTED_DIRECT_DEPENDENCIES = {
     "google-adk",
