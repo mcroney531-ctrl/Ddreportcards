@@ -408,6 +408,13 @@ class CaseSelectionTest(HarnessTestCase):
         ledger = self.run_paid()
         self.assertEqual({t["case"] for t in ledger["baseline"]["turns"]}, {"C1"})
 
+    def test_max_turns_runs_only_the_first_turns(self):
+        self.write_approval(3, case_ids=["C1"], max_turns=1)
+        ledger = self.run_paid()
+        for v in ("baseline", "candidate"):
+            self.assertEqual([(t["case"], t["turn"]) for t in ledger[v]["turns"]], [("C1", 1)])
+        self.assertEqual(len(FakeAnthropic.instances[0].creates), 2)     # one turn: tool round + reply
+
     def test_unknown_case_id_refused(self):
         self.write_approval(3, case_ids=["C9"])
         with self.assertRaises(SystemExit):

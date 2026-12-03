@@ -249,6 +249,14 @@ def load_cases(approval: dict, default_path: str) -> dict:
         if missing:
             raise SystemExit(f"approval names unknown case ids: {missing}")
         doc["cases"] = [byid[w] for w in wanted]
+    if approval.get("max_turns"):
+        # Run only the first N turns of each selected case (e.g. a cold
+        # evaluation before its follow-up has been approved).
+        n = int(approval["max_turns"])
+        if n < 1:
+            raise SystemExit("max_turns must be at least 1")
+        for c in doc["cases"]:
+            c["turns"] = c["turns"][:n]
     if approval.get("include_heldout"):
         raw = os.environ.get(HELDOUT_ENV, "")
         if not raw:

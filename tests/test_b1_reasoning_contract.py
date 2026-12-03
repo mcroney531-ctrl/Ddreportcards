@@ -84,8 +84,8 @@ class EvaluateSectionTest(unittest.TestCase):
             "not film",                                                            # stats vs film
             "do not claim traits or technique",
             "Dynasty value is a market reference, not a price anyone has to pay or accept",
-            "No one of these decides it alone",                                    # verdict is not an equation
-            "roster strategy or risk can outweigh a value gap",
+            "Any one of them can turn out to be decisive in a given trade, but none wins by default",
+            "roster strategy or risk can outweigh a value gap, and a value gap can outweigh fit",
             "You may disagree with the market; say why when you do",
             "Judge rosters whole",
             "including how scarce quarterbacks are",
