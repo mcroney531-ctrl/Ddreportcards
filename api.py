@@ -1422,7 +1422,15 @@ def _execute_chat_tool(name: str, tool_input: dict, latest_user_text: str = "") 
             limit = min(100, max(1, tool_input.get("limit") or 25))
             return trending_players(limit=limit)
         if name == "get_league_info":
-            return league_info()
+            # The assistant's copy also carries the draft calendar, so "the next
+            # draft" is read from Sleeper rather than inferred from today's date.
+            # The public /league endpoint is unchanged.
+            out = league_info()
+            try:
+                out["draft_cycle"] = picks_module.draft_cycle(LEAGUE_ID)
+            except Exception:  # noqa: BLE001
+                out["draft_cycle"] = {"available": False, "reason": "draft calendar unavailable"}
+            return out
         if name == "get_team_roster":
             return team_roster(team=(tool_input.get("team") or "").upper())
         if name == "get_player_news":
