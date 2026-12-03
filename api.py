@@ -175,14 +175,39 @@ async def _budget_keepalive_loop() -> None:
         await asyncio.sleep(BUDGET_KEEPALIVE_INTERVAL_SECONDS)
 
 
+def _news_collector_on() -> bool:
+    import news
+    try:
+        return news.collector_enabled()
+    except Exception:  # noqa: BLE001 — news must never stop the app from starting
+        return False
+
+
+async def _news_collector_loop() -> None:
+    """Collect the news feeds now, then every 30 minutes. Opt-in
+    (GM_NEWS_COLLECTOR=1 and Upstash configured). Runs off the event loop
+    with a hard timeout; news.collect() never raises, and this loop swallows
+    anything that slips through, so chat is never affected."""
+    import news
+    while True:
+        try:
+            await asyncio.wait_for(asyncio.to_thread(news.collect), timeout=120)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("news_collect_failed error=%s", type(exc).__name__)
+        await asyncio.sleep(news.COLLECT_INTERVAL_SECONDS)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await _prewarm_litellm()
     keepalive = asyncio.create_task(_budget_keepalive_loop())
+    collector = asyncio.create_task(_news_collector_loop()) if _news_collector_on() else None
     try:
         yield
     finally:
         keepalive.cancel()
+        if collector:
+            collector.cancel()
 
 
 app = FastAPI(title="Dynasty Report Cards API", version="2.0", lifespan=lifespan)
@@ -1325,6 +1350,47 @@ CHAT_TOOLS = [
 _CHAT_TOOLS_JSON = json.dumps(CHAT_TOOLS)
 
 
+# Layer 1 (B1 football intelligence) tools. Deliberately NOT in CHAT_TOOLS:
+# production doesn't offer them until an evaluation says they help. The
+# evaluation harness composes tool lists per variant.
+PLAYER_PROFILE_TOOL = {
+    "name": "get_player_profile",
+    "description": (
+        "A player's football profile in one call: age, experience and draft capital; his LISTED depth-chart "
+        "role (a listing, not proof of who plays) with each position-group teammate's season usage and his "
+        "team's QB room; health and practice status; this season's per-game rates (QB: yards per attempt, "
+        "completion %, TD/INT and sack rates, QBR; RB: carries, targets, yards per carry, catch rate; WR/TE: "
+        "targets, catch rate, yards per route run and aDOT as ESPN reports them); his team's last 6 games "
+        "one line each, including games where he barely played or didn't play; last-4 vs season averages; "
+        "and dated headlines about him plus material reporting about his team. Facts and rates only, with no "
+        "market values: use get_player_value or evaluate_trade for what the market thinks. Requires the "
+        "Sleeper player_id."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {"sleeper_id": {"type": "string", "description": "Sleeper player ID"}},
+        "required": ["sleeper_id"],
+    },
+}
+PLAYER_HEADLINES_TOOL = {
+    "name": "get_player_headlines",
+    "description": (
+        "Dated NFL headlines about a player from the last few weeks (up to 21 days), plus material reporting "
+        "about his team (injuries, role changes, transactions, contracts, coaching). Each item has date, "
+        "source, link, and whether it reads as reporting or opinion. Headlines and feed summaries only, not "
+        "full articles; no match means nothing in the collected feeds, not that nothing happened. Requires "
+        "the Sleeper player_id."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {"sleeper_id": {"type": "string", "description": "Sleeper player ID"},
+                       "days": {"type": "integer", "description": "How many days back, 1-21. Default 21."}},
+        "required": ["sleeper_id"],
+    },
+}
+LAYER1_TOOLS = [PLAYER_PROFILE_TOOL, PLAYER_HEADLINES_TOOL]
+
+
 def _execute_chat_tool(name: str, tool_input: dict, latest_user_text: str = "") -> dict:
     """Dispatch a Claude tool call to the matching route function above,
     in-process — no HTTP round-trip. Route functions raise HTTPException on
@@ -1367,6 +1433,21 @@ def _execute_chat_tool(name: str, tool_input: dict, latest_user_text: str = "") 
                 sleeper_id=tool_input.get("sleeper_id", ""),
                 games=min(6, max(1, int(games))),
             )
+        if name == "get_player_profile":
+            import player_profile
+            return player_profile.player_profile(tool_input.get("sleeper_id", ""))
+        if name == "get_player_headlines":
+            import news
+            meta = get_all_players().get(tool_input.get("sleeper_id", ""))
+            if not meta:
+                return {"error": f"No player with id {tool_input.get('sleeper_id')!r}"}
+            import player_profile
+            all_p = get_all_players()
+            related = [t.get("name") for t in _positional_depth_chart(all_p, meta.get("team"), meta.get("position"))] + \
+                [q.get("name") for q in _team_quarterbacks(all_p, meta.get("team"))]
+            return news.player_headlines(meta.get("full_name") or "", meta.get("team"),
+                                         days=tool_input.get("days") or news.RETENTION_DAYS, related_names=related,
+                                         last_name_alone=player_profile.unique_last_name(all_p, meta))
         if name == "evaluate_trade":
             a_picks = tool_input.get("team_a_picks") or []
             b_picks = tool_input.get("team_b_picks") or []
