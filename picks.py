@@ -55,22 +55,49 @@ def _draft_rounds(league_id: str) -> int:
     return _DEFAULT_ROUNDS
 
 
-def _future_seasons(league_id: str, traded: list[dict]) -> list[str]:
-    """The draft seasons still tradeable.
+def _completed_draft_seasons(league_id: str) -> set[str]:
+    """Seasons whose rookie draft Sleeper reports as complete. Empty if the
+    drafts can't be read (the season-based rule below still applies)."""
+    try:
+        return {str(d["season"]) for d in (get_league_drafts(league_id) or [])
+                if d.get("season") and d.get("status") == "complete"}
+    except Exception:  # noqa: BLE001 — a missing draft list must not sink the inventory
+        return set()
 
-    Anchored on the league's current season rather than the calendar: during
+
+def _future_seasons(league_id: str, traded: list[dict]) -> list[str]:
+    """The draft seasons still tradeable: drafts that haven't happened yet.
+
+    Anchored on the league's current season rather than the calendar. During
     the 2026 season the 2026 rookie draft has already happened, so the next
-    three are 2027-2029. Any season that shows up in traded_picks is unioned
-    in, so an unusual league setting cannot silently drop picks.
+    three are 2027-2029. In the offseason, when the league has rolled to a new
+    season but that season's draft is still ahead, the current season counts
+    until Sleeper marks its draft complete.
+
+    Seasons found in traded_picks are unioned in, so an unusual league setting
+    can't silently drop picks, BUT never a season whose draft is complete, and
+    never one before the current season. Sleeper keeps traded_picks entries
+    for finished drafts. Unioning those in listed already-used picks (a "2026
+    1st" during the 2026 season) as if they were still held.
     """
     seasons: set[str] = set()
+    current = None
     try:
         current = int(get_league_info(league_id).get("season"))
-        seasons.update(str(current + n) for n in range(1, _SEASONS_AHEAD + 1))
+        seasons.update(str(current + n) for n in range(0, _SEASONS_AHEAD + 1))
     except Exception:  # noqa: BLE001
         pass
     seasons.update(str(t["season"]) for t in traded if t.get("season"))
-    return sorted(seasons)
+    done = _completed_draft_seasons(league_id)
+    keep = {s for s in seasons
+            if s not in done and (current is None or not s.isdigit() or int(s) >= current)}
+    if current is not None and str(current) in keep:
+        # Current season's draft still ahead: the window is it plus the next
+        # two, matching Sleeper's three-drafts-out limit.
+        keep.discard(str(current + _SEASONS_AHEAD))
+        keep |= {s for s in seasons if s in {t.get("season") for t in traded} and s not in done
+                 and s.isdigit() and int(s) > current}
+    return sorted(keep)
 
 
 def _standings(rosters: list[dict]) -> dict[int, dict]:
