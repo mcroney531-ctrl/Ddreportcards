@@ -117,6 +117,13 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(f["efficiency"]["completion_pct"]["last_n"], 56.8)
         self.assertEqual(f["efficiency"]["sack_rate_pct"]["last_n"], 17.3)
         self.assertEqual(f["efficiency"]["yards_per_attempt"], {"last_n": 7.21, "season": 7.1})
+        self.assertTrue(f["samples_identical"])           # 4 appearances = his 4 games with stats
+        self.assertIn("cannot establish a trajectory", f["note"])
+
+    def test_no_stats_is_not_called_inactivity(self):
+        meaning = self.p["recent"]["status_meaning"]["no_stats"]
+        self.assertIn("does NOT establish", meaning)
+        self.assertNotIn("(inactive or did not play)", meaning)
 
     def test_identity_role_and_health(self):
         self.assertEqual(self.p["identity"]["draft"], {"year": 2026, "round": 1, "overall_pick": 1})
@@ -138,6 +145,14 @@ class ProfileTest(unittest.TestCase):
             p = pp.player_profile("13269")
         self.assertIsNone(p["season"])
         self.assertTrue(any("no athlete id" in m for m in p["missing"]))
+
+
+class FormSampleTest(unittest.TestCase):
+    def test_distinct_samples_are_not_flagged(self):
+        games = [{"status": "played", "date": f"2026-11-0{i}", "line": {"receivingTargets": 5.0}} for i in range(1, 5)]
+        f = pp.form(games, {"gamesPlayed": 11.0, "receivingTargets": 37.0}, "TE", "2026-12-03")
+        self.assertFalse(f["samples_identical"])
+        self.assertNotIn("note", f)
 
 
 class RateMathTest(unittest.TestCase):

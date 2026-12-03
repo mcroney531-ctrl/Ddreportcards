@@ -171,7 +171,8 @@ def recent_games(espn_id: str, pos: str, team: str | None, season: int, now_iso:
     """His team's last WINDOW_GAMES completed games, oldest first, with his
     status in each, taken from his ESPN event log:
       played       a stat line exists (plus the involved flag)
-      no_stats     he's on the game record but recorded no statistics
+      no_stats     he's on the game record but recorded no statistics (that
+                 is not proof he was inactive: snaps aren't visible)
       no_record    the game isn't in his log at all: injured reserve,
                    inactive, or not with this team yet
     Falls back to his own log's last entries, and says so, if the team
@@ -294,6 +295,13 @@ def form(games: list[dict], totals: dict, pos: str, today: str) -> dict:
     recent_eff, season_eff = _efficiency(summed, pos) if last else {}, _efficiency(totals, pos)
     for k in season_eff:
         out["efficiency"][k] = {"last_n": recent_eff.get(k) if last else None, "season": season_eff[k]}
+    # When the recent appearances ARE the whole season (a rookie with four
+    # games, say), the two columns are the same sample and can't show a trend.
+    identical = bool(last) and gp is not None and len(last) >= gp
+    out["samples_identical"] = identical
+    if identical:
+        out["note"] = (f"The last {len(last)} appearances are all of his {int(gp)} games with stats this season: "
+                       "recent and season figures are the same sample and cannot establish a trajectory.")
     return out
 
 
@@ -399,7 +407,9 @@ def player_profile(sleeper_id: str) -> dict:
         "window_source": source,
         "involved_rule": rule,
         "status_meaning": {"played": "a stat line exists for him in that game",
-                           "no_stats": "on the game record with no statistics (inactive or did not play)",
+                           "no_stats": "on the game record with no recorded statistics. This does NOT establish "
+                                       "that he was inactive or didn't play: a player can take snaps without "
+                                       "recording a statistic. Snap participation isn't available.",
                            "no_record": "not in his game log at all: injured reserve, inactive, or not yet "
                                         "with this team. Not evidence about his role."},
         "summary": {"games_in_window": len(games),
