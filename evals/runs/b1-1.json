@@ -1,0 +1,15 @@
+{
+ "run_id": "b1-1",
+ "approved_by": "owner and GPT review (in chat): paid B1 evaluation, cold six-player trade first",
+ "approved_on": "2026-12-03",
+ "comparison": "b1",
+ "variants": ["baseline", "candidate"],
+ "cases_file": "evals/cases_b1.json",
+ "case_ids": ["T1"],
+ "max_turns": 1,
+ "intel_file": "evals/eval_intel_b1.json",
+ "cap_usd_per_variant": 2.5,
+ "combined_ceiling_usd": 5,
+ "retries": "none; stop on first error; no further paid runs without new approval",
+ "scope": "T1 turn 1 only (the cold evaluation). The follow-up turn and cases J1, P1 and held-out need separate approval."
+}
