@@ -113,3 +113,46 @@ class DraftCycleTest(unittest.TestCase):
             info = api._execute_chat_tool("get_league_info", {}, "")
         self.assertEqual(info["draft_cycle"]["next_rookie_draft"], "2027")
         self.assertNotIn("draft_cycle", api.league_info())      # the public /league endpoint is unchanged
+
+
+class DraftCalendarContextTest(unittest.TestCase):
+    """Every chat turn carries the draft calendar; unavailable is explicit."""
+
+    def setUp(self):
+        picks._reset_calendar_for_tests()
+
+    def tearDown(self):
+        picks._reset_calendar_for_tests()
+
+    def ctx(self, now, info=None, drafts=None, fail=False):
+        info_mock = mock.patch.object(picks, "get_league_info", side_effect=RuntimeError("down")) if fail else \
+            mock.patch.object(picks, "get_league_info", return_value=info or {"season": "2026"})
+        with info_mock, mock.patch.object(picks, "get_league_drafts",
+                                          return_value=drafts or [{"season": "2026", "status": "complete"}]):
+            return picks.draft_calendar_context(LEAGUE, now=now)
+
+    def test_states_the_next_draft_outright(self):
+        line = self.ctx(1_796_300_000)
+        self.assertIn("the next rookie draft is the 2027 draft", line)
+        self.assertIn("Completed rookie drafts: 2026", line)
+        self.assertIn("as of 2026-12-0", line)
+
+    def test_unavailable_never_guesses(self):
+        line = self.ctx(1_796_300_000, fail=True)
+        self.assertTrue(line.startswith("DRAFT CALENDAR: unavailable"))
+        self.assertNotIn("2027", line)
+
+    def test_stale_cache_is_dated_then_dropped(self):
+        t0 = 1_796_300_000
+        self.ctx(t0)
+        self.assertIn("as of", self.ctx(t0 + 24 * 3600, fail=True))          # within 48h: dated cache
+        self.assertIn("unavailable", self.ctx(t0 + 49 * 3600, fail=True))   # beyond: explicit unavailable
+
+    def test_chat_puts_it_in_the_system_prompt_after_the_rules(self):
+        import chat_prompt
+        s = chat_prompt.build_chat_system("APP", [{"role": "user", "content": "x"}], "2026-12-03",
+                                          calendar="DRAFT CALENDAR (x)")
+        self.assertLess(s.index("CRITICAL RULES"), s.index("DRAFT CALENDAR (x)"))
+        self.assertLess(s.index("DRAFT CALENDAR (x)"), s.index("APP"))
+        import api, inspect
+        self.assertIn("calendar=_draft_calendar_context()", inspect.getsource(api.chat))

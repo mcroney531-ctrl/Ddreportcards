@@ -1495,6 +1495,14 @@ def _execute_chat_tool(name: str, tool_input: dict, latest_user_text: str = "") 
 from chat_prompt import CHAT_SYSTEM_PROMPT, _conversation_stance, build_chat_system  # noqa: E402,F401
 
 
+def _draft_calendar_context() -> str:
+    """Every chat turn states the draft calendar (see picks.draft_calendar_context)."""
+    try:
+        return picks_module.draft_calendar_context(LEAGUE_ID)
+    except Exception:  # noqa: BLE001 — a calendar problem must never block chat
+        return ""
+
+
 @app.post("/chat")
 async def chat(request: Request) -> dict:
     """GM Command's assistant. Accepts the same body shape the frontend has
@@ -1521,7 +1529,8 @@ async def chat(request: Request) -> dict:
     max_tokens = params["max_tokens"]
     frontend_system = params["system"]
 
-    system = build_chat_system(frontend_system, messages, datetime.date.today().isoformat())
+    system = build_chat_system(frontend_system, messages, datetime.date.today().isoformat(),
+                               calendar=_draft_calendar_context())
     return await run_chat_loop(
         model=model, max_tokens=max_tokens, system=system, messages=messages,
         client=_anthropic_client, execute_tool=_execute_chat_tool,

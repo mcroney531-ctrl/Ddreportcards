@@ -202,10 +202,13 @@ def _conversation_stance(messages: list) -> str:
     )
 
 
-def build_chat_system(frontend_system: str | None, messages: list, today: str) -> str:
+def build_chat_system(frontend_system: str | None, messages: list, today: str, calendar: str = "") -> str:
     """The complete system prompt for one /chat request, in production order:
-    backend rules, then the app's system text, then follow-up guidance."""
+    backend rules, the draft calendar line (when given), then the app's system
+    text, then follow-up guidance."""
     system = CHAT_SYSTEM_PROMPT.format(today=today)
+    if calendar:
+        system += f"\n\n{calendar}"
     if frontend_system:
         system += f"\n\n{frontend_system}"
     system += _conversation_stance(messages)

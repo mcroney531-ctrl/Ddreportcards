@@ -126,6 +126,7 @@ def record(scenario_name: str, today: str) -> dict:
          mock.patch.object(chat_prompt, "_conversation_stance", baseline._conversation_stance), \
          mock.patch.object(api, "CHAT_TOOLS", PRE_B1_TOOLS), \
          mock.patch.object(api, "_CHAT_TOOLS_JSON", json.dumps(PRE_B1_TOOLS)), \
+         mock.patch.object(api, "_draft_calendar_context", lambda: ""), \
          mock.patch.object(api, "_anthropic_client", fake_client), \
          mock.patch.object(api, "_execute_chat_tool", fake_tool), \
          mock.patch.object(chat_guard, "SHARED_SECRET", ""):
