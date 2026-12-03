@@ -1,0 +1,238 @@
+"""R1a/R1b harness: one frozen source snapshot and one frozen clock for every
+scored comparison in a run, proven without network or paid calls."""
+import json
+import os
+import pathlib
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from unittest import mock
+
+import httpx
+
+import api
+import news
+import picks
+import player_profile
+from evals import run_eval
+from evals.source_snapshot import SourceSnapshot, frozen_clock
+from tests.test_eval_harness import SNAP, FakeAnthropic, HarnessTestCase
+
+AT = 1796300000.0      # 2026-12-03
+
+
+def _real(status=200, body="{}", ctype="application/json"):
+    r = mock.Mock(status_code=status, text=body, headers={"content-type": ctype})
+    return r
+
+
+class SnapshotTest(unittest.TestCase):
+    def test_record_then_replay_and_misses_are_counted_not_fetched(self):
+        snap = SourceSnapshot(frozen_at=AT)
+        with mock.patch("evals.source_snapshot._REAL_GET", return_value=_real(body='{"a": 1}')):
+            with snap.active("record"):
+                httpx.get("http://espn/x", params={"page": 2}, timeout=5)
+        self.assertIn("https://espn/x|[[\"page\", 2]]", snap.entries)      # http ref stored as https
+        live = mock.Mock(side_effect=AssertionError("frozen mode went live"))
+        with mock.patch("evals.source_snapshot._REAL_GET", live), snap.active("frozen"):
+            self.assertEqual(httpx.get("https://espn/x", params={"page": 2}).json(), {"a": 1})
+            with self.assertRaises(httpx.ConnectError):
+                httpx.get("https://espn/y?secret=1")
+        self.assertEqual(snap.misses, ["https://espn/y"])                  # no query strings kept
+        self.assertIs(httpx.get, httpx.get)                                 # patch removed after use
+
+    def test_save_load_round_trip(self):
+        snap = SourceSnapshot({"https://a|": {"status": 404, "body": "no", "type": "t"}}, frozen_at=AT)
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "s.json.gz"
+            snap.save(p)
+            back = SourceSnapshot.load(p)
+        self.assertEqual((back.entries, back.frozen_at), (snap.entries, AT))
+        with back.active("frozen"):
+            r = httpx.get("https://a")
+        self.assertEqual(r.status_code, 404)
+        with self.assertRaises(httpx.HTTPStatusError):
+            r.raise_for_status()
+
+    def test_frozen_clock_pins_news_profile_and_season(self):
+        with frozen_clock(AT):
+            self.assertEqual(news.now_fn(), AT)
+            self.assertEqual(player_profile.now_utc(), datetime.fromtimestamp(AT, timezone.utc))
+            self.assertEqual(api._current_nfl_season(), 2026)
+        with frozen_clock(datetime(2027, 3, 1, tzinfo=timezone.utc).timestamp()):
+            self.assertEqual(api._current_nfl_season(), 2026)               # offseason: last season
+
+
+class AppInputsTest(unittest.TestCase):
+    def test_feeds_sleeper_and_clock_come_from_the_snapshot(self):
+        feed = run_eval.APP_FEEDS[0]
+        snap = SourceSnapshot({
+            f"{feed}|": {"status": 200, "body": "<rss/>", "type": "xml"},
+            "https://api.sleeper.app/v1/players/nfl|": {"status": 200, "body": "{}", "type": "json"},
+            "https://api.sleeper.app/v1/players/nfl/trending/add|[[\"limit\", 5]]": {"status": 200, "body": "[]",
+                                                                                   "type": "json"},
+            "https://api.sleeper.app/v1/league/9/users|": {"status": 500, "body": "x", "type": "json"}}, frozen_at=AT)
+        out = run_eval.app_inputs(snap)
+        self.assertEqual(out["feeds"][feed], "<rss/>")
+        self.assertEqual(out["feeds"][run_eval.APP_FEEDS[-1]], "")          # unrecorded feed: empty, as offline
+        self.assertEqual(out["sleeper_recorded"], {"https://api.sleeper.app/v1/players/nfl": "{}"})
+        self.assertEqual(out["now_ms"], int(AT * 1000))
+
+    def test_capture_serves_recorded_sleeper_freezes_the_clock_and_reports_live_reads(self):
+        js = (pathlib.Path(run_eval.__file__).parent / "frontend_capture.js").read_text()
+        self.assertIn("ctx.clock.setFixedTime(new Date(spec.now_ms))", js)
+        self.assertIn("spec.sleeper_recorded[key]", js)
+        self.assertIn("out.sleeper_live = sleeperLive", js)
+
+
+class R1ComparisonTest(HarnessTestCase):
+    """R1a adds the profile (headlines off); R1b adds headlines. Same B1 prompt and
+    app on both sides, so one tool change is the only difference."""
+
+    def seen_headline_flags(self, comparison):
+        seen = []
+        real = api.run_chat_loop
+
+        async def spy(**kw):
+            seen.append(player_profile.INCLUDE_HEADLINES)
+            return await real(**kw)
+        self.write_approval(3, comparison=comparison)
+        with mock.patch.object(api, "run_chat_loop", spy):
+            self.run_paid()
+        return seen
+
+    def test_r1a_offers_the_profile_with_headlines_switched_off(self):
+        seen = self.seen_headline_flags("r1a")
+        base, cand = FakeAnthropic.instances
+        self.assertEqual(base.creates[0]["tools"], api.CHAT_TOOLS)
+        self.assertEqual(cand.creates[0]["tools"], api.CHAT_TOOLS + [api.PLAYER_PROFILE_TOOL])
+        self.assertEqual(base.creates[0]["system"].count("HOW TO EVALUATE"), 1)
+        self.assertEqual(base.creates[0]["system"], cand.creates[0]["system"])
+        self.assertEqual(set(seen), {True, False})                       # off only for the candidate
+        self.assertTrue(player_profile.INCLUDE_HEADLINES)                # restored afterwards
+
+    def test_r1b_offers_only_the_headlines_tool(self):
+        self.seen_headline_flags("r1b")
+        base, cand = FakeAnthropic.instances
+        self.assertEqual(cand.creates[0]["tools"], api.CHAT_TOOLS + [api.PLAYER_HEADLINES_TOOL])
+        self.assertEqual(base.creates[0]["system"], cand.creates[0]["system"])
+
+    def test_profile_omits_headlines_when_switched_off(self):
+        self.assertTrue(player_profile.INCLUDE_HEADLINES)                # production default
+
+
+class R2ComparisonTest(HarnessTestCase):
+    def test_r2_runs_the_reasoning_loop_for_the_candidate_only_and_logs_its_trace(self):
+        self.write_approval(3, comparison="r2")
+        with mock.patch.object(api, "_user_roster_ids", return_value=set()), \
+             mock.patch.object(api, "get_all_players", return_value={}):
+            ledger = self.run_paid()
+        base, cand = FakeAnthropic.instances
+        self.assertNotIn("begin_evaluation", [t["name"] for t in base.creates[0]["tools"]])
+        self.assertIn("begin_evaluation", [t["name"] for t in cand.creates[0]["tools"]])
+        self.assertEqual(base.creates[0]["system"], cand.creates[0]["system"])
+        self.assertNotIn("workflow", ledger["baseline"]["turns"][0])
+        w = ledger["candidate"]["turns"][0]["workflow"]
+        self.assertEqual((w["workflow"], w["calls"]), ("ordinary", 2))   # the fake never enters
+        out = self.dir / "out"
+        for f in ("blind.A.json", "blind.B.json"):
+            self.assertNotIn('"workflow"', (out / f).read_text())
+        self.assertIn('"workflow"', (out / "transcripts.candidate.json").read_text())
+
+    def test_r3_gives_both_sides_layer1_tools(self):
+        self.write_approval(3, comparison="r3")
+        with mock.patch.object(api, "_user_roster_ids", return_value=set()), \
+             mock.patch.object(api, "get_all_players", return_value={}):
+            self.run_paid()
+        base, cand = FakeAnthropic.instances
+        self.assertEqual(base.creates[0]["tools"], api.CHAT_TOOLS + api.LAYER1_TOOLS)
+        self.assertEqual([t["name"] for t in cand.creates[0]["tools"]][:-1],
+                         [t["name"] for t in api.CHAT_TOOLS + api.LAYER1_TOOLS])
+
+
+class FrozenRunTest(HarnessTestCase):
+    def run_frozen(self, comparisons, entries=None, miss_in=None):
+        snap = SourceSnapshot(entries or {"https://src/known|": {"status": 200, "body": "{}", "type": "j"}},
+                              frozen_at=AT)
+        path = self.dir / "snap.json.gz"
+        snap.save(path)
+        self.write_approval(3, comparisons=comparisons, source_snapshot=True)
+        seen = {"today": [], "calendar": []}
+        calls = []
+
+        def stub(name, tool_input, latest=""):
+            # Every tool read goes through httpx.get; one comparison's candidate
+            # asks for something the snapshot lacks.
+            calls.append(name)
+            url = "https://src/unknown" if (miss_in and len(calls) == 1) else "https://src/known"
+            try:
+                httpx.get(url)
+            except httpx.ConnectError:
+                return {"error": "upstream unavailable"}
+            return {"stub": name}
+        args = mock.Mock(approval=str(self.approval), cases=str(self.dir / "cases.json"), out=str(self.dir / "out"),
+                         snapshot=str(path),
+                         frontend_baseline=str(SNAP / "baseline" / "frontend_capture.json"),
+                         frontend_candidate=str(SNAP / "candidate" / "frontend_capture.json"))
+        (self.dir / "cases.json").write_text(json.dumps({"model": "claude-sonnet-5", "max_tokens": 16000,
+                                                         "cases": [{"id": "C1", "turns": ["Offer: A for B"]}]}))
+        real_build = run_eval.chat_prompt.build_chat_system
+
+        def build(app, msgs, today, calendar=""):
+            seen["today"].append(today)
+            seen["calendar"].append(calendar)
+            return real_build(app, msgs, today, calendar=calendar)
+        live = mock.Mock(side_effect=AssertionError("went live during a frozen run"))
+        with mock.patch.dict(os.environ, {"ANTHROPIC_EVAL_API_KEY": "k", "GITHUB_RUN_ATTEMPT": "1"}), \
+             mock.patch.object(run_eval.anthropic, "Anthropic", FakeAnthropic), \
+             mock.patch.object(api, "_execute_chat_tool", stub), \
+             mock.patch("evals.source_snapshot._REAL_GET", live), \
+             mock.patch.object(picks, "draft_calendar_context",
+                               lambda lid, now=None: f"DRAFT CALENDAR (as of {int(now)})"), \
+             mock.patch.object(run_eval.chat_prompt, "build_chat_system", build):
+            run_eval.paid(args)
+        return json.loads((self.dir / "out" / "ledger.json").read_text()), seen
+
+    def test_two_comparisons_share_one_snapshot_clock_and_calendar(self):
+        ledger, seen = self.run_frozen(["r1a", "r1b"])
+        self.assertEqual(set(ledger["comparisons"]), {"r1a", "r1b"})
+        self.assertEqual(ledger["clock_frozen_at"], int(AT))
+        self.assertEqual(set(seen["today"]), {"2026-12-03"})
+        self.assertEqual(set(seen["calendar"]), {f"DRAFT CALENDAR (as of {int(AT)})"})
+        for name in ("r1a", "r1b"):
+            c = ledger["comparisons"][name]
+            self.assertEqual((c["snapshot_misses"], c["comparison_valid"]), (0, True))
+            self.assertEqual(c["evidence"]["drift_audit"], {"skipped": "sources frozen by snapshot"})
+            self.assertTrue((self.dir / "out" / name / "blind_key.json").exists())
+        self.assertNotIn("known", json.dumps(ledger))                     # no URLs in the public ledger
+
+    def test_a_miss_invalidates_only_the_comparison_it_happened_in(self):
+        ledger, _ = self.run_frozen(["r1a", "r1b"], miss_in=True)       # the run's first read: r1a
+        self.assertEqual(ledger["comparisons"]["r1a"]["comparison_valid"], False)
+        self.assertGreater(ledger["comparisons"]["r1a"]["snapshot_misses"], 0)
+        self.assertEqual(ledger["comparisons"]["r1b"]["comparison_valid"], True)
+
+    def test_several_comparisons_without_a_snapshot_are_refused(self):
+        self.write_approval(3, comparisons=["r1a", "r1b"])
+        with self.assertRaises(SystemExit) as e:
+            self.run_paid()
+        self.assertIn("source_snapshot", str(e.exception))
+        self.assertEqual(FakeAnthropic.instances, [])
+
+    def test_unknown_comparison_in_the_list_is_refused(self):
+        self.write_approval(3, comparisons=["r1a", "nope"], source_snapshot=True)
+        with self.assertRaises(SystemExit):
+            self.run_paid()
+
+
+class CrawlPrivacyTest(unittest.TestCase):
+    def test_workflow_never_uploads_the_snapshot(self):
+        wf = (pathlib.Path(run_eval.__file__).parent.parent / ".github" / "workflows" / "b1-eval.yml").read_text()
+        self.assertIn("run_eval snapshot", wf)
+        self.assertNotIn("snapshot.json.gz }", wf)
+        for block in wf.split("upload-artifact")[1:]:
+            self.assertNotIn("snapshot", block.split("\n")[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -464,7 +464,7 @@ class B1WorkflowTest(unittest.TestCase):
     WF = (pathlib.Path(__file__).resolve().parent.parent / ".github" / "workflows" / "b1-eval.yml").read_text()
 
     def test_same_spend_guards_as_phase_a(self):
-        self.assertIn("branches: [claude/b1-football-reasoning]", self.WF)
+        self.assertIn("branches: [claude/b1-football-reasoning, claude/b1-layer1]", self.WF)
         self.assertIn("github.run_attempt == 1", self.WF)
         self.assertIn("--diff-filter=A ", self.WF)
         self.assertNotIn("pull_request", self.WF)

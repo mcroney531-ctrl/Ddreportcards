@@ -75,7 +75,15 @@ FORM_FIELDS = {
     "WR": ["receivingTargets", "receptions", "receivingYards"],
     "TE": ["receivingTargets", "receptions", "receivingYards"],
 }
+# The R1a experiment switches headlines off to isolate the profile's evidence
+# shaping from news access (R1b). Production keeps them on.
+INCLUDE_HEADLINES = True
 USAGE_FIELD = {"QB": "passingAttempts", "RB": "rushingAttempts", "WR": "receivingTargets", "TE": "receivingTargets"}
+
+
+def now_utc() -> datetime:
+    """The clock. The evaluation harness pins it to a source snapshot's time."""
+    return datetime.now(timezone.utc)
 
 
 def _r(x, nd=2):
@@ -367,7 +375,7 @@ def player_profile(sleeper_id: str) -> dict:
 
     jobs = {"teammates": teammates}
     if espn_id:
-        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+        now_iso = now_utc().strftime("%Y-%m-%dT%H:%MZ")
         jobs.update({"athlete": athlete, "totals": lambda: _season_totals(espn_id, season, pos),
                      "games": lambda: recent_games(espn_id, pos, team, season, now_iso),
                      "form_games": lambda: last_appearances(espn_id, pos)})
@@ -420,13 +428,13 @@ def player_profile(sleeper_id: str) -> dict:
                     "no_record": sum(1 for g in games if g.get("status") == "no_record")},
         "games": games,
     }
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today = now_utc().strftime("%Y-%m-%d")
     profile["form"] = form(games_for_form, totals, pos, today) if games_for_form and totals else None
     related = [t.get("name") for t in api._positional_depth_chart(all_p, team, pos)] + \
         [q.get("name") for q in api._team_quarterbacks(all_p, team)]
-    hl = news.player_headlines(meta.get("full_name") or "", team, related_names=related,
-                               last_name_alone=unique_last_name(all_p, meta))
-    profile["headlines"] = hl
+    if INCLUDE_HEADLINES:
+        profile["headlines"] = news.player_headlines(meta.get("full_name") or "", team, related_names=related,
+                                                     last_name_alone=unique_last_name(all_p, meta))
     profile["missing"] = missing
     profile["note"] = ("Facts and rates only, with no labels, grades or market data. Season rates divide by "
                        "games with a stat line; 'recent' shows every game in the window, including low and "

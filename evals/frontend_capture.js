@@ -14,7 +14,12 @@
 //   node frontend_capture.js <gm_dir> <spec.json> <out.json>
 // spec.json: { "sleeper": "live" | "<path to synthetic sleeper fixture>",
 //              "intel": { <owner_id>: {name, breakdown, observations:[text]} },
-//              "messages": ["user text", ...] }
+//              "messages": ["user text", ...],
+//              optional, from a frozen source snapshot:
+//              "feeds": {feed url: xml}, "sleeper_recorded": {url: json text},
+//              "now_ms": the snapshot's clock }
+// With sleeper_recorded, Sleeper reads are served from it; a URL it lacks goes
+// live and is listed in the output's sleeper_live, so drift is visible.
 const { chromium } = require('playwright');
 const fs = require('fs');
 const path = require('path');
@@ -49,6 +54,8 @@ function intelCache(intel) {
 (async () => {
   const browser = await chromium.launch();
   const ctx = await browser.newContext({ serviceWorkers: 'block' });
+  if (spec.now_ms) await ctx.clock.setFixedTime(new Date(spec.now_ms));   // timers still run
+  const sleeperLive = [];
   await ctx.addInitScript((cache) => {
     localStorage.setItem('gmc_intel_v2', JSON.stringify(cache));
     localStorage.removeItem('gmCommandAccessKey');   // no key: the app never syncs or writes
@@ -56,12 +63,28 @@ function intelCache(intel) {
   await ctx.route('**/*', async (route) => {
     const u = new URL(route.request().url());
     if (u.origin === PROD) {
+      // Recorded feeds (spec.feeds: {feed url: xml}) are served through the app's own
+      // fetch-proxy shape ({contents}), so headline blocks match production; without
+      // them every feed is empty, as before.
+      if (u.pathname === '/.netlify/functions/fetch-proxy' && spec.feeds) {
+        const target = u.searchParams.get('url') || '';
+        return route.fulfill({ status: 200, contentType: 'application/json',
+                               body: JSON.stringify({ contents: spec.feeds[target] || '' }) });
+      }
       if (u.pathname.startsWith('/.netlify/functions/')) return route.fulfill({ status: 200, contentType: 'text/xml', body: '<rss><channel></channel></rss>' });
       let p = path.join(GM_DIR, decodeURIComponent(u.pathname));
       if (!fs.existsSync(p) || fs.statSync(p).isDirectory()) p = path.join(GM_DIR, 'index.html');
       return route.fulfill({ status: 200, contentType: TYPES[path.extname(p)] || 'application/octet-stream', body: fs.readFileSync(p) });
     }
     if (u.hostname === 'api.sleeper.app') {
+      if (spec.sleeper_recorded) {
+        const key = u.origin + u.pathname;
+        if (key in spec.sleeper_recorded) {
+          return route.fulfill({ status: 200, contentType: 'application/json', body: spec.sleeper_recorded[key] });
+        }
+        sleeperLive.push(u.pathname.replace(/\/user\/[^/]+$/, '/user/<name>'));
+        return route.continue();
+      }
       if (!synthetic) return route.continue();
       let body = [];
       if (/\/v1\/user\//.test(u.pathname)) body = synthetic.user;
@@ -77,6 +100,12 @@ function intelCache(intel) {
   page.on('pageerror', (e) => errors.push(String(e)));
   await page.goto(PROD + '/index.html');
   await page.waitForFunction(() => typeof leaguemates !== 'undefined' && leaguemates.length > 0 && window.liveSystemPrompt, null, { timeout: 60000 });
+  if (spec.feeds) {
+    // Wait for the app's feed load to finish, then rebuild its prompt so the
+    // roster headlines it collects at build time are included.
+    await page.waitForFunction(() => typeof dataHealth !== 'undefined' && dataHealth.feeds && dataHealth.feeds.at, null, { timeout: 30000 });
+    await page.evaluate(() => { if (typeof buildSystemPrompt === 'function') buildSystemPrompt(); });
+  }
   const out = await page.evaluate(async (messages) => ({
     liveSystemPrompt: window.liveSystemPrompt,
     fallbackSystemPrompt: fallbackSystemPrompt(await requireGmConfig()),
@@ -86,6 +115,8 @@ function intelCache(intel) {
     }),
   }), spec.messages || []);
   out.page_errors = errors;
+  if (spec.sleeper_recorded) out.sleeper_live = sleeperLive;
+  if (spec.feeds) out.feed_items = await page.evaluate(() => (window.rotowireItems || []).length);
   fs.writeFileSync(OUT_PATH, JSON.stringify(out, null, 1));
   await browser.close();
   if (errors.length) { console.error('page errors:', errors); process.exit(1); }

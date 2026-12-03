@@ -66,6 +66,7 @@ import api
 import budget
 import chat_prompt
 from evals import b1_baseline_chat_prompt, baseline_chat_prompt
+from evals.source_snapshot import SourceSnapshot, frozen_clock
 
 HERE = pathlib.Path(__file__).resolve().parent
 HARD_CAP_USD = 3.00
@@ -82,7 +83,41 @@ COMPARISONS = {
                 "candidate": (b1_baseline_chat_prompt, PRE_B1_TOOLS), "app_edits": (A9, A10)},
     "b1": {"baseline": (b1_baseline_chat_prompt, PRE_B1_TOOLS),
            "candidate": (chat_prompt, None), "app_edits": (B1_APP,)},
+    # Layer 1 ladder: the B1 prompt and app on both sides, one tool change each.
+    # R1a: evidence shaping alone (the profile, with its headlines switched off).
+    "r1a": {"baseline": (chat_prompt, None),
+            "candidate": (chat_prompt, api.CHAT_TOOLS + [api.PLAYER_PROFILE_TOOL], {"profile_headlines": False}),
+            "app_edits": (), "app": "candidate"},
+    # R1b: on-demand news access alone.
+    "r1b": {"baseline": (chat_prompt, None),
+            "candidate": (chat_prompt, api.CHAT_TOOLS + [api.PLAYER_HEADLINES_TOOL]),
+            "app_edits": (), "app": "candidate"},
+    # R2: the Layer 2 workflow alone (begin_evaluation, football-only research,
+    # validated assessment, judgment), with today's tools.
+    "r2": {"baseline": (chat_prompt, None),
+           "candidate": (chat_prompt, None, {"loop": "reasoning"}),
+           "app_edits": (), "app": "candidate"},
+    # R3: Layer 1 tools with and without the workflow.
+    "r3": {"baseline": (chat_prompt, api.CHAT_TOOLS + api.LAYER1_TOOLS),
+           "candidate": (chat_prompt, api.CHAT_TOOLS + api.LAYER1_TOOLS, {"loop": "reasoning"}),
+           "app_edits": (), "app": "candidate"},
 }
+# The app's own feed URLs (index.html NEWS_FEEDS), recorded so the app capture
+# can be served the same headlines production would have shown.
+APP_FEEDS = [
+    "https://www.rotowire.com/rss/news.php?sport=NFL",
+    "https://www.rotowire.com/rss/news.php?sport=NFL&type=transactions",
+    "https://www.espn.com/espn/rss/nfl/news",
+    "https://profootballtalk.nbcsports.com/feed/",
+    "https://www.cbssports.com/rss/headlines/nfl/",
+    "https://www.pff.com/news/feed",
+]
+# Per-run context shared by both variants: the frozen date and the draft
+# calendar line (production adds it to every turn).
+RUN_CTX = {"today": None, "calendar": ""}
+# get_trending_players' limit is part of Sleeper's URL, so the crawl records
+# the values the model plausibly asks for; any other value shows as a miss.
+TRENDING_LIMITS = (5, 10, 15, 20, 25, 30, 40, 50, 100)
 VARIANT_PROMPTS = {"baseline": baseline_chat_prompt, "candidate": chat_prompt}
 HELDOUT_ENV = "EVAL_HELDOUT_CASES"
 KEY_PATTERN = re.compile(r"sk-ant-[A-Za-z0-9_-]{8,}")
@@ -153,8 +188,9 @@ def load_approval(path: str) -> dict:
     if set(a["variants"]) - set(VARIANT_PROMPTS):
         raise SystemExit("approval names an unknown variant")
     a.setdefault("comparison", "phase-a")
-    if a["comparison"] not in COMPARISONS:
-        raise SystemExit("approval names an unknown comparison")
+    for c in a.get("comparisons") or [a["comparison"]]:
+        if c not in COMPARISONS:
+            raise SystemExit("approval names an unknown comparison")
     consumed = json.loads((pathlib.Path(__file__).parent / "consumed_runs.json").read_text())["consumed"]
     if a["run_id"] in consumed:
         raise SystemExit(f"approval {a['run_id']!r} is already consumed; a new paid run needs a new approval")
@@ -201,7 +237,8 @@ def new_case_state(case, transcripts):
 def run_turn(variant, text, cases_doc, frontend, cache, client, out, spec=None):
     """One user turn for one variant. Returns ("ok", None), ("budget", detail)
     or ("api_error", classification). spec = (prompt module, tool definitions)."""
-    module, tools = spec or COMPARISONS["phase-a"][variant]
+    module, tools, *rest = spec or COMPARISONS["phase-a"][variant]
+    opts = rest[0] if rest else {}
     contexts = {c["text"]: c for c in frontend["contexts"]}
     history = out["history"]
     history.append({"role": "user", "content": text})
@@ -212,13 +249,26 @@ def run_turn(variant, text, cases_doc, frontend, cache, client, out, spec=None):
         outbound[-1] = {"role": "user", "content": ctx["news"] + "\n\n" + text}
     with mock.patch.object(chat_prompt, "CHAT_SYSTEM_PROMPT", module.CHAT_SYSTEM_PROMPT), \
          mock.patch.object(chat_prompt, "_conversation_stance", module._conversation_stance):
-        system = chat_prompt.build_chat_system(app_system, outbound, time.strftime("%Y-%m-%d", time.gmtime()))
+        system = chat_prompt.build_chat_system(app_system, outbound,
+                                               RUN_CTX["today"] or time.strftime("%Y-%m-%d", time.gmtime()),
+                                               calendar=RUN_CTX["calendar"])
     tool_log = []
+    import player_profile
+    headlines = mock.patch.object(player_profile, "INCLUDE_HEADLINES", opts.get("profile_headlines", True))
     try:
-        payload = asyncio.run(api.run_chat_loop(
-            model=cases_doc["model"], max_tokens=cases_doc["max_tokens"], system=system,
-            messages=copy.deepcopy(outbound), client=client, execute_tool=cache.executor(variant, tool_log),
-            tools=tools))
+        with headlines:
+            kw = dict(model=cases_doc["model"], max_tokens=cases_doc["max_tokens"], system=system,
+                      messages=copy.deepcopy(outbound), client=client,
+                      execute_tool=cache.executor(variant, tool_log), tools=tools)
+            if opts.get("loop") == "reasoning":
+                import reasoning
+                all_p = api.get_all_players()
+                names = [p.get("full_name") for p in all_p.values()
+                         if p.get("team") and p.get("position") in ("QB", "RB", "WR", "TE")]
+                payload = asyncio.run(reasoning.run_reasoning_loop(**kw, user_roster_ids=api._user_roster_ids(),
+                                                                   player_names=names))
+            else:
+                payload = asyncio.run(api.run_chat_loop(**kw))
     except HTTPException as exc:
         history.pop()
         out["turns"].append({"user": text, "stopped": f"budget: {exc.status_code}"})
@@ -230,7 +280,10 @@ def run_turn(variant, text, cases_doc, frontend, cache, client, out, spec=None):
         return "api_error", info
     reply = reply_text(payload)
     history.append({"role": "assistant", "content": reply})
-    out["turns"].append({"user": text, "reply": reply, "tools": tool_log})
+    turn = {"user": text, "reply": reply, "tools": tool_log}
+    if payload.get("workflow"):
+        turn["workflow"] = payload["workflow"]
+    out["turns"].append(turn)
     return "ok", None
 
 
@@ -279,6 +332,89 @@ def capture_spec(args):
     intel_path = HERE.parent / approval.get("intel_file", "evals/eval_intel.json")
     spec = {"sleeper": "live", "intel": json.loads(intel_path.read_text())["intel"],
             "messages": [t for c in doc["cases"] for t in c["turns"]]}
+    if approval.get("source_snapshot"):
+        # The app reads the same frozen sources as the backend: recorded feeds,
+        # recorded Sleeper responses, and the snapshot's clock.
+        snap = SourceSnapshot.load(args.snapshot)
+        spec.update(app_inputs(snap))
+    pathlib.Path(args.out).write_text(json.dumps(spec))
+    return 0
+
+
+def app_inputs(snap: SourceSnapshot) -> dict:
+    feeds, sleeper = {}, {}
+    for k, e in snap.entries.items():
+        url, params = k.split("|", 1)
+        if params or e["status"] != 200:
+            continue
+        if url.startswith("https://api.sleeper.app/"):
+            sleeper[url] = e["body"]
+    for u in APP_FEEDS:
+        e = snap.entries.get(f"{u}|")
+        feeds[u] = e["body"] if e and e["status"] == 200 else ""
+    return {"feeds": feeds, "sleeper_recorded": sleeper, "now_ms": int(snap.frozen_at * 1000)}
+
+
+def crawl(args):
+    """Record the source snapshot for a frozen comparison: every upstream read
+    the tools could make for this league, taken in one pass just before the
+    scored runs. Costs nothing (no model calls). The snapshot holds league
+    data, so it stays on the runner: it is never uploaded or printed."""
+    import news
+    from concurrent.futures import ThreadPoolExecutor
+    snap = SourceSnapshot()
+    errors = {}
+
+    def call(name, tool_input):
+        try:
+            r = api._execute_chat_tool(name, tool_input, "")
+        except Exception as exc:  # noqa: BLE001
+            r = {"error": type(exc).__name__}
+        if isinstance(r, dict) and r.get("error"):
+            errors[name] = errors.get(name, 0) + 1
+        return r
+
+    with snap.active("record"):
+        mem = news.MemoryNewsStore()
+        news.collect(mem)
+        news._set_store_for_tests(mem)
+        for u in APP_FEEDS:
+            try:
+                news.fetch_feed(u)
+            except Exception:  # noqa: BLE001 - a broken feed is recorded as missing
+                errors["app feed"] = errors.get("app feed", 0) + 1
+        for name in ("get_league_info", "get_league_rosters_summary", "get_pick_inventory"):
+            call(name, {})
+        for limit in TRENDING_LIMITS:
+            call("get_trending_players", {"limit": limit})
+        import picks
+        picks.draft_calendar_context(api.LEAGUE_ID, now=snap.frozen_at)
+        owners = [u.get("display_name") for u in api.get_league_users(api.LEAGUE_ID) if u.get("display_name")]
+        for o in owners:
+            call("get_roster", {"owner": o})
+            call("get_pick_inventory", {"owner": o})
+        all_p = api.get_all_players()
+        teams = sorted({p.get("team") for p in all_p.values() if p.get("team")})
+        rostered = {pid for r in api.get_league_rosters(api.LEAGUE_ID) for pid in (r.get("players") or [])
+                    if all_p.get(pid, {}).get("position") in ("QB", "RB", "WR", "TE")}
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda t: call("get_team_roster", {"team": t}), teams))
+
+            def player(pid):
+                for name, inp in (("get_player_profile", {"sleeper_id": pid}),
+                                  ("get_player_stats", {"sleeper_id": pid, "games": 6}),
+                                  ("get_player_news", {"sleeper_id": pid}),
+                                  ("get_player_headlines", {"sleeper_id": pid})):
+                    call(name, inp)
+                call("get_player_value", {"player_name": all_p.get(pid, {}).get("full_name") or ""})
+            list(pool.map(player, sorted(rostered)))
+        news._set_store_for_tests(None)
+    snap.save(args.out)
+    s = snap.summary()
+    # Counts only: no names, no league content.
+    print(json.dumps({"entries": s["entries"], "by_host": s["by_host"], "frozen_at": s["frozen_at"],
+                      "players": len(rostered), "teams": len(teams), "tool_errors": errors}, indent=1))
+    return 0
     pathlib.Path(args.out).write_text(json.dumps(spec))
     return 0
 
@@ -289,11 +425,49 @@ def paid(args):
     if not key:
         raise SystemExit("ANTHROPIC_EVAL_API_KEY is not set; refusing to run.")
     cap_usd = min(float(approval["cap_usd_per_variant"]), HARD_CAP_USD)
-    comparison = COMPARISONS[approval["comparison"]]
     cases_doc = load_cases(approval, args.cases)
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     frontends = {v: json.loads(pathlib.Path(getattr(args, f"frontend_{v}")).read_text()) for v in approval["variants"]}
+    names = approval.get("comparisons") or [approval["comparison"]]
+    if not approval.get("source_snapshot"):
+        if len(names) > 1:
+            raise SystemExit("several comparisons in one run need source_snapshot, so they share evidence")
+        RUN_CTX.update(today=None, calendar="")
+        return _run_comparison(names[0], approval, cases_doc, frontends, out, key, cap_usd, frozen=False)
+    # Frozen sources: every upstream read comes from the snapshot recorded
+    # just before this run, and the clock is pinned to the snapshot's time.
+    snap = SourceSnapshot.load(args.snapshot)
+    import news
+    import picks
+    with snap.active("frozen"), frozen_clock(snap.frozen_at):
+        mem = news.MemoryNewsStore()
+        news.collect(mem)
+        news._set_store_for_tests(mem)
+        RUN_CTX.update(today=time.strftime("%Y-%m-%d", time.gmtime(snap.frozen_at)),
+                       calendar=picks.draft_calendar_context(api.LEAGUE_ID, now=snap.frozen_at))
+        ledgers = {}
+        for name in names:
+            sub = out / name if len(names) > 1 else out
+            sub.mkdir(parents=True, exist_ok=True)
+            misses_before = len(snap.misses)
+            ledgers[name] = _run_comparison(name, approval, cases_doc, frontends, sub, key, cap_usd, frozen=True)
+            ledgers[name]["snapshot_misses"] = len(snap.misses) - misses_before
+            ledgers[name]["comparison_valid"] = ledgers[name]["snapshot_misses"] == 0
+            (sub / "ledger.json").write_text(json.dumps(ledgers[name], indent=1))
+    summary = {"snapshot": snap.summary(), "clock_frozen_at": int(snap.frozen_at),
+               "draft_calendar_line": bool(RUN_CTX["calendar"]), "comparisons": ledgers}
+    if len(names) > 1:
+        (out / "ledger.json").write_text(json.dumps(summary, indent=1))
+    print(json.dumps({k: v for k, v in summary.items() if k != "comparisons"}, indent=1))
+    return 0
+
+
+def _run_comparison(name, approval, cases_doc, frontends, out, key, cap_usd, frozen):
+    comparison = COMPARISONS[name]
+    if comparison.get("app") == "candidate":
+        # Both sides run the B1 app; only the backend tool set differs.
+        frontends = {v: frontends["candidate"] for v in frontends}
     cache = ToolCache(out / "tool_cache.json")
     state = {}
     for v in approval["variants"]:
@@ -319,7 +493,7 @@ def paid(args):
                 calls0, usd0, t0 = len(s["meter"].calls), s["meter"].usd, time.time()
                 with mock.patch.object(budget, "_store", s["store"]), \
                      mock.patch.object(budget, "DAILY_LIMIT_MICRO", int(cap_usd * budget.USD)), \
-                     mock.patch.object(budget, "day_key", lambda now=None, _v=v: f"eval:{approval['run_id']}:{_v}"):
+                     mock.patch.object(budget, "day_key", lambda now=None, _v=v: f"eval:{approval['run_id']}:{name}:{_v}"):
                     status, info = run_turn(v, text, cases_doc, frontends[v], cache, s["client"], outs[v],
                                             comparison[v])
                 last = outs[v]["turns"][-1] if outs[v]["turns"] else {}
@@ -331,19 +505,22 @@ def paid(args):
                     "no_final_text": status == "ok" and (not (last.get("reply") or "").strip()
                                                          or (last.get("reply") or "").startswith("[error]")),
                     "seconds": round(time.time() - t0, 1),
-                    "usd": round(s["meter"].usd - usd0, 4)})
+                    "usd": round(s["meter"].usd - usd0, 4),
+                    # Layer 2 trace: counts, phases and failure codes only.
+                    **({"workflow": last["workflow"]} if last.get("workflow") else {})})
                 if status != "ok":
                     s["stopped"] = case["id"]
                     run_stop = {"reason": status, "detail": info, "case": case["id"], "turn": i, "variant": v}
                     break
     cache.save()
-    drift = audit_drift(cache)
+    # Under a frozen snapshot re-fetching can't drift; misses are counted instead.
+    drift = {"skipped": "sources frozen by snapshot"} if frozen else audit_drift(cache)
     parity = frontend_parity(frontends, comparison["app_edits"])
     ledger = {v: {"usd": round(s["meter"].usd, 4), "cap_usd": cap_usd, "model_calls": len(s["meter"].calls),
                   "input_tokens": sum(c["input_tokens"] for c in s["meter"].calls),
                   "output_tokens": sum(c["output_tokens"] for c in s["meter"].calls),
                   "stopped_at_case": s["stopped"], "turns": s["turn_metrics"]} for v, s in state.items()}
-    ledger["comparison"] = approval["comparison"]
+    ledger["comparison"] = name
     ledger["tool_cache"] = {"entries": len(cache.entries), "live_misses": cache.misses}
     ledger["evidence"] = {"drift_audit": drift, "frontend_parity": parity}
     ledger["run_stopped"] = run_stop
@@ -356,9 +533,14 @@ def paid(args):
     random.SystemRandom().shuffle(labels)
     mapping = dict(zip("AB", labels))
     for letter, v in mapping.items():
-        (out / f"blind.{letter}.json").write_text(json.dumps(state[v]["transcripts"], indent=1, default=str))
+        # The workflow trace would name the variant; the reviewer sees replies and tool calls only.
+        blind = {cid: {**c, "turns": [{k: t[k] for k in t if k != "workflow"} for t in c["turns"]]}
+                 for cid, c in state[v]["transcripts"].items()}
+        (out / f"blind.{letter}.json").write_text(json.dumps(blind, indent=1, default=str))
     (out / "blind_key.json").write_text(json.dumps(mapping))
-    print(json.dumps(ledger, indent=1))
+    if not frozen:
+        print(json.dumps(ledger, indent=1))
+    return ledger
 
 
 
@@ -460,7 +642,8 @@ def scan_for_credentials(out_dir: pathlib.Path) -> None:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["smoke", "paid", "spec"])
+    ap.add_argument("mode", choices=["smoke", "paid", "spec", "snapshot"])
+    ap.add_argument("--snapshot", help="frozen source snapshot (written by the snapshot mode)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--approval")
     ap.add_argument("--cases", default=str(HERE / "cases.json"))
@@ -469,7 +652,7 @@ def main():
     args = ap.parse_args()
     try:
         rc = (smoke(args) if args.mode == "smoke" else capture_spec(args) if args.mode == "spec"
-              else (paid(args) or 0))
+              else crawl(args) if args.mode == "snapshot" else (paid(args) or 0))
     except SystemExit:
         raise
     except Exception as exc:  # noqa: BLE001

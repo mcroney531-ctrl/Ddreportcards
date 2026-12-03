@@ -11,11 +11,16 @@
 # Held-out cases come only from the EVAL_HELDOUT_CASES secret, which reaches
 # only the two paid steps that need it. Their text is never printed, and every
 # output that contains it is sealed before upload.
+# Frozen comparisons (approval "source_snapshot": true, e.g. R1a + R1b): before
+# any model call, one crawl records every upstream source the tools can read,
+# and the app capture and every scored comparison then read only that snapshot
+# at its clock. The snapshot holds league data: it stays on the runner, is
+# never printed or uploaded, and is deleted with the outputs.
 name: b1-eval
 
 on:
   push:
-    branches: [claude/b1-football-reasoning]
+    branches: [claude/b1-football-reasoning, claude/b1-layer1]
 
 permissions:
   contents: read
@@ -83,7 +88,7 @@ jobs:
     # First attempt only: a re-run replays the original push and its approval.
     if: needs.checks.outputs.approval != '' && github.run_attempt == 1
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     env:
       ANTHROPIC_EVAL_API_KEY: ${{ secrets.ANTHROPIC_EVAL_API_KEY }}
     steps:
@@ -101,12 +106,21 @@ jobs:
           bash scripts/render_build.sh
           npm install --no-save "playwright@${PLAYWRIGHT_VERSION}"
           npx playwright install --with-deps chromium
-      - name: Capture the app's prompt text (live Sleeper, synthetic intel)
+      - name: Freeze sources (no model calls; counts only in the log)
+        run: |
+          mkdir -p _eval_snap
+          if jq -e '.source_snapshot == true' "${{ needs.checks.outputs.approval }}" >/dev/null; then
+            python -m evals.run_eval snapshot --out _eval_snap/snapshot.json.gz
+          else
+            echo "approval does not freeze sources"
+          fi
+      - name: Capture the app's prompt text (synthetic intel; frozen sources when approved)
         env:
           EVAL_HELDOUT_CASES: ${{ secrets.EVAL_HELDOUT_CASES }}
         run: |
           mkdir -p _eval_out/paid
-          python -m evals.run_eval spec --approval "${{ needs.checks.outputs.approval }}" --out _eval_out/spec.json
+          python -m evals.run_eval spec --approval "${{ needs.checks.outputs.approval }}" --out _eval_out/spec.json \
+            --snapshot _eval_snap/snapshot.json.gz
           node evals/frontend_capture.js _gm_baseline _eval_out/spec.json _eval_out/paid/frontend.baseline.json
           node evals/frontend_capture.js _gm_candidate _eval_out/spec.json _eval_out/paid/frontend.candidate.json
       - name: Run the approved evaluation
@@ -115,12 +129,12 @@ jobs:
         run: |
           python -m evals.run_eval paid --approval "${{ needs.checks.outputs.approval }}" --out _eval_out/paid \
             --frontend-baseline _eval_out/paid/frontend.baseline.json \
-            --frontend-candidate _eval_out/paid/frontend.candidate.json
+            --frontend-candidate _eval_out/paid/frontend.candidate.json --snapshot _eval_snap/snapshot.json.gz
       - name: Seal results (public repo; only the encrypted bundle and the numbers-only ledger leave)
         if: always()
         run: |
           if [ -d _eval_out/paid ]; then bash evals/seal_results.sh _eval_out/paid _eval_upload; fi
-          rm -rf _eval_out
+          rm -rf _eval_out _eval_snap
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: eval-results-sealed, path: _eval_upload, retention-days: 7, if-no-files-found: ignore }

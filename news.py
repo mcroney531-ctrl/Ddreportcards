@@ -243,6 +243,15 @@ class RedisNewsStore:
         return {flat[i]: json.loads(flat[i + 1]) for i in range(0, len(flat), 2)}
 
 
+def now() -> float:
+    """The clock. The evaluation harness pins it to a source snapshot's time."""
+    return time.time()
+
+
+def now_fn() -> float:
+    return now()
+
+
 _store = None
 _store_lock = threading.Lock()
 
@@ -292,7 +301,7 @@ def collect(target=None, feeds=FEEDS, fetch=fetch_feed, now: float | None = None
 
 def _collect(target, feeds, fetch, now):
     target = target if target is not None else store()
-    now = time.time() if now is None else now
+    now = now_fn() if now is None else now
     summary = {}
     if target is None:
         return {"skipped": "store not configured"}
@@ -367,7 +376,7 @@ def player_headlines(full_name: str, team: str | None, days: int = RETENTION_DAY
                   or it's about his team's head coach or offensive staff.
     Every item keeps source, date, link, kind (report/opinion) and topics.
     """
-    now = time.time() if now is None else now
+    now = now_fn() if now is None else now
     days = max(1, min(int(days), RETENTION_DAYS))
     if items is None:
         items, reason = _recent_items(now)
