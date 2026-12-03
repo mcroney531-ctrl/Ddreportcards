@@ -14,6 +14,12 @@ What changed, approved wording only:
   A8  follow-up guidance: most follow-ups aren't challenges.
 What must not change: the grounding rules (2-9, 12, 13, 15, 16), the tool
 definitions, and the assembly order.
+
+B1 (football reasoning) later edited rules 1, 5, 8, 13 and 17 and the tool
+descriptions on purpose. Those edits are pinned in
+tests/test_b1_reasoning_contract.py against the deployed Phase A prompt
+(evals/b1_baseline_chat_prompt.py); this file keeps checking Phase A's own
+wording wherever B1 left it alone.
 """
 import json
 import pathlib
@@ -80,7 +86,7 @@ class RequiredWordingTest(unittest.TestCase):
             with self.subTest(s):
                 self.assertIn(s, r11)
         r17 = rule(NEW, 17)
-        for s in ("Its weight depends on the decision", "in dynasty, age, future opportunity and long-term value",
+        for s in ("Its weight depends on the decision", "in dynasty, age, future role and trajectory",
                   "they do not show snap share, routes run, or why a coach used a player"):
             with self.subTest(s):
                 self.assertIn(s, r17)
@@ -110,7 +116,7 @@ class RemovedWordingTest(unittest.TestCase):
 
 class GroundingPinnedTest(unittest.TestCase):
     def test_untouched_rules_are_byte_identical(self):
-        for n in (2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 15, 16):
+        for n in (2, 3, 4, 6, 7, 9, 12, 15, 16):       # 5, 8, 13: edited by B1
             with self.subTest(rule=n):
                 self.assertEqual(rule(NEW, n), rule(OLD, n))
 
@@ -120,15 +126,19 @@ class GroundingPinnedTest(unittest.TestCase):
             with self.subTest(s):
                 self.assertIn(s, rule(NEW, 11))
 
-    def test_tool_definitions_unchanged(self):
+    def test_phase_a_left_the_tool_definitions_alone(self):
+        # The definitions as deployed through Phase A, pinned as the B1
+        # baseline, are byte-for-byte the ones in the original recording.
         import hashlib
         recorded = GOLDEN["scenarios"]["first_turn_text"]["calls"][1]["tools_sha256"]
-        now = hashlib.sha256(json.dumps(api.CHAT_TOOLS, sort_keys=True).encode()).hexdigest()
-        self.assertEqual(now, recorded)
+        pre_b1 = json.loads((pathlib.Path(__file__).parent.parent / "evals" / "b1_baseline_tools.json").read_text())
+        self.assertEqual(hashlib.sha256(json.dumps(pre_b1, sort_keys=True).encode()).hexdigest(), recorded)
 
     def test_size_growth_is_bounded(self):
-        # Approved wording adds ~3.4k chars (~850 tokens) to the backend rules.
-        self.assertLess(len(NEW), len(OLD) * 1.35)
+        # Phase A's approved wording added ~3.4k chars (~850 tokens). B1's
+        # growth is bounded separately, against the deployed Phase A prompt.
+        from evals import b1_baseline_chat_prompt as phase_a_deployed
+        self.assertLess(len(phase_a_deployed.CHAT_SYSTEM_PROMPT.format(today=TODAY)), len(OLD) * 1.35)
 
 
 if __name__ == "__main__":

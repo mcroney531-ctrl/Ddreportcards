@@ -1098,10 +1098,11 @@ CHAT_TOOLS = [
     {
         "name": "get_player_value",
         "description": (
-            "Look up dynasty and redraft fantasy value for a player by name. "
-            "Returns FantasyCalc dynasty value, position rank, redraft value, 30-day trend, "
-            "AND current Sleeper data: team, depth_chart_order (1=starter), status, and injury_status. "
-            "Use for any question about what a player is worth in dynasty. "
+            "Look up a player by name: his market value (FantasyCalc dynasty value, position rank, "
+            "redraft value, 30-day trend) AND current Sleeper data: team, depth_chart_order (the listed "
+            "role; 1 = listed starter), status, and injury_status. Use it for what the market prices a "
+            "player at and for his current listed role and status. It is not a judgement of how good he "
+            "is; pair it with get_player_stats for that. "
             "Each result includes a player_id — pass it to get_player_news for full injury/practice details."
         ),
         "input_schema": {
@@ -1196,7 +1197,7 @@ CHAT_TOOLS = [
         "name": "get_team_roster",
         "description": (
             "Get all current skill-position players on an NFL team, sorted by position and depth chart order. "
-            "depth_chart_order=1 means the starter. "
+            "depth_chart_order=1 is the listed starter (a listed role, not proof of who plays). "
             "ALWAYS call this before naming a player's competition or backfield situation — "
             "never assume from training data who is on a team, because players get cut and traded. "
             "Example: call get_team_roster(\"LAC\") before saying who the Chargers RB1 is."
@@ -1216,7 +1217,7 @@ CHAT_TOOLS = [
         "name": "get_player_news",
         "description": (
             "Get a player's CURRENT NFL status from live Sleeper data: team, depth chart position "
-            "(depth_chart_order=1 means starter), injury status, and practice participation. "
+            "(depth_chart_order=1 is the listed starter), injury status, and practice participation. "
             "Call this whenever you need to verify present-day facts — roster cuts, team changes, "
             "depth chart shifts — because your training data is ~1 year behind. "
             "Requires the Sleeper player_id returned by get_player_value."
@@ -1243,6 +1244,9 @@ CHAT_TOOLS = [
             "a player has played, looked, or produced, and for 'did he do anything last week'. "
             "available:false with a note means there is genuinely nothing on file — usually he "
             "has not played — and that is the answer, not a reason to estimate. "
+            "games_played counts every game he appeared in, including games where he barely played; "
+            "it is not starts, and nothing here returns starts — describe participation from the "
+            "per-game lines (attempts, carries, targets). "
             "Requires the Sleeper player_id from get_player_value."
         ),
         "input_schema": {
@@ -1263,10 +1267,10 @@ CHAT_TOOLS = [
     {
         "name": "evaluate_trade",
         "description": (
-            "Evaluate a proposed trade using actual FantasyCalc dynasty values — not a guess. "
+            "Compare how the market (FantasyCalc dynasty values) prices each side of a proposed trade — not a guess. "
             "Give the sleeper_ids each side is sending away; returns each side's total value sent, "
             "the net value delta, and a fairness read (even trade / slight edge / lopsided). "
-            "ALWAYS use this for any trade-fairness question instead of estimating values from memory — "
+            "Use this for the market side of a trade evaluation instead of estimating values from memory — "
             "get sleeper_ids from get_player_value or get_roster first. "
             "team_a/team_b are just labels — the response's `direction` field resolves which side is "
             "actually the user by checking who is on his roster, and flags a conflict if you split the "
@@ -1476,7 +1480,10 @@ async def run_chat_loop(*, model: str, max_tokens: int, system: str, messages: l
             # CHAT_TOOLS left out ~8.3KB of tool definitions that go up on
             # every round — more than the system prompt — so the "pessimistic"
             # path was quietly the optimistic one.
-            fallback_chars = len(str(messages)) + len(system) + len(_CHAT_TOOLS_JSON)
+            # The tools actually sent this round (the eval harness can pass a
+            # different set), not the module default.
+            tools_json = _CHAT_TOOLS_JSON if tools is CHAT_TOOLS else json.dumps(tools)
+            fallback_chars = len(str(messages)) + len(system) + len(tools_json)
             counted_input = -(-fallback_chars // 3)
 
         try:

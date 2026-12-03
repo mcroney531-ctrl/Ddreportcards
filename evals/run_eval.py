@@ -1,4 +1,11 @@
-"""Phase A evaluation harness: baseline vs. candidate prompt, same everything else.
+"""Evaluation harness: baseline vs. candidate prompt, same everything else.
+
+Comparisons (approval field "comparison"):
+  phase-a  pre-Phase-A prompt (evals/baseline_chat_prompt.py) vs Phase A as
+           deployed (evals/b1_baseline_chat_prompt.py). Both use the pre-B1
+           tool definitions (evals/b1_baseline_tools.json).
+  b1       Phase A as deployed, with the pre-B1 tool definitions, vs B1
+           (chat_prompt.py with api.CHAT_TOOLS). Same corrected data for both.
 
 What runs is production code: api.run_chat_loop (the /chat tool loop),
 api.CHAT_TOOLS, api._execute_chat_tool (the real tools), and
@@ -58,11 +65,26 @@ from fastapi import HTTPException
 import api
 import budget
 import chat_prompt
-from evals import baseline_chat_prompt
+from evals import b1_baseline_chat_prompt, baseline_chat_prompt
 
 HERE = pathlib.Path(__file__).resolve().parent
 HARD_CAP_USD = 3.00
+PRE_B1_TOOLS = json.loads((HERE / "b1_baseline_tools.json").read_text())
+A9 = ("When evaluating trades give a clear verdict.", "When he asks for a verdict, give a clear one.")
+A10 = ("so a live lookup OVERRIDES it: call ",
+       "so when one of those facts matters to your answer, a live lookup overrides it: call ")
+B1_APP = ("Keep responses concise — this is a mobile app.",
+          "Keep responses tight for a phone: cut repetition and filler, never the football reasoning.")
+# variant -> (prompt module, tool definitions; None = api.CHAT_TOOLS), plus the
+# only app-text edits the two captured app prompts may differ by.
+COMPARISONS = {
+    "phase-a": {"baseline": (baseline_chat_prompt, PRE_B1_TOOLS),
+                "candidate": (b1_baseline_chat_prompt, PRE_B1_TOOLS), "app_edits": (A9, A10)},
+    "b1": {"baseline": (b1_baseline_chat_prompt, PRE_B1_TOOLS),
+           "candidate": (chat_prompt, None), "app_edits": (B1_APP,)},
+}
 VARIANT_PROMPTS = {"baseline": baseline_chat_prompt, "candidate": chat_prompt}
+HELDOUT_ENV = "EVAL_HELDOUT_CASES"
 KEY_PATTERN = re.compile(r"sk-ant-[A-Za-z0-9_-]{8,}")
 
 
@@ -130,6 +152,9 @@ def load_approval(path: str) -> dict:
             raise SystemExit(f"approval file missing {field!r}")
     if set(a["variants"]) - set(VARIANT_PROMPTS):
         raise SystemExit("approval names an unknown variant")
+    a.setdefault("comparison", "phase-a")
+    if a["comparison"] not in COMPARISONS:
+        raise SystemExit("approval names an unknown comparison")
     consumed = json.loads((pathlib.Path(__file__).parent / "consumed_runs.json").read_text())["consumed"]
     if a["run_id"] in consumed:
         raise SystemExit(f"approval {a['run_id']!r} is already consumed; a new paid run needs a new approval")
@@ -173,10 +198,10 @@ def new_case_state(case, transcripts):
     return out
 
 
-def run_turn(variant, text, cases_doc, frontend, cache, client, out):
+def run_turn(variant, text, cases_doc, frontend, cache, client, out, spec=None):
     """One user turn for one variant. Returns ("ok", None), ("budget", detail)
-    or ("api_error", classification)."""
-    module = VARIANT_PROMPTS[variant]
+    or ("api_error", classification). spec = (prompt module, tool definitions)."""
+    module, tools = spec or COMPARISONS["phase-a"][variant]
     contexts = {c["text"]: c for c in frontend["contexts"]}
     history = out["history"]
     history.append({"role": "user", "content": text})
@@ -192,7 +217,8 @@ def run_turn(variant, text, cases_doc, frontend, cache, client, out):
     try:
         payload = asyncio.run(api.run_chat_loop(
             model=cases_doc["model"], max_tokens=cases_doc["max_tokens"], system=system,
-            messages=copy.deepcopy(outbound), client=client, execute_tool=cache.executor(variant, tool_log)))
+            messages=copy.deepcopy(outbound), client=client, execute_tool=cache.executor(variant, tool_log),
+            tools=tools))
     except HTTPException as exc:
         history.pop()
         out["turns"].append({"user": text, "stopped": f"budget: {exc.status_code}"})
@@ -208,13 +234,55 @@ def run_turn(variant, text, cases_doc, frontend, cache, client, out):
     return "ok", None
 
 
+def load_cases(approval: dict, default_path: str) -> dict:
+    """The cases this approval covers: its cases_file (default --cases),
+    narrowed to case_ids when given, plus the held-out cases when
+    include_heldout is set. Held-out cases arrive only through the
+    EVAL_HELDOUT_CASES environment variable (a GitHub secret) and are never
+    printed; their ids must start with "H"."""
+    path = HERE.parent / approval["cases_file"] if approval.get("cases_file") else pathlib.Path(default_path)
+    doc = json.loads(path.read_text())
+    if approval.get("case_ids"):
+        wanted = list(approval["case_ids"])
+        byid = {c["id"]: c for c in doc["cases"]}
+        missing = [w for w in wanted if w not in byid]
+        if missing:
+            raise SystemExit(f"approval names unknown case ids: {missing}")
+        doc["cases"] = [byid[w] for w in wanted]
+    if approval.get("include_heldout"):
+        raw = os.environ.get(HELDOUT_ENV, "")
+        if not raw:
+            raise SystemExit("include_heldout is set but no held-out cases were provided; refusing to run.")
+        try:
+            held = json.loads(raw)["cases"]
+        except Exception:  # noqa: BLE001 - never echo the secret's content
+            raise SystemExit("held-out cases are not valid JSON of the form {\"cases\": [...]}") from None
+        if not held or any(not str(c.get("id", "")).startswith("H") or not c.get("turns") for c in held):
+            raise SystemExit("every held-out case needs an id starting with H and at least one turn")
+        doc["cases"] = doc["cases"] + held
+    return doc
+
+
+def capture_spec(args):
+    """Write the app-capture spec for an approval: every turn's text (held-out
+    included) and the approval's synthetic intel. Prints nothing about cases."""
+    approval = load_approval(args.approval)
+    doc = load_cases(approval, args.cases)
+    intel_path = HERE.parent / approval.get("intel_file", "evals/eval_intel.json")
+    spec = {"sleeper": "live", "intel": json.loads(intel_path.read_text())["intel"],
+            "messages": [t for c in doc["cases"] for t in c["turns"]]}
+    pathlib.Path(args.out).write_text(json.dumps(spec))
+    return 0
+
+
 def paid(args):
     approval = load_approval(args.approval)
     key = os.environ.get("ANTHROPIC_EVAL_API_KEY", "")
     if not key:
         raise SystemExit("ANTHROPIC_EVAL_API_KEY is not set; refusing to run.")
     cap_usd = min(float(approval["cap_usd_per_variant"]), HARD_CAP_USD)
-    cases_doc = json.loads(pathlib.Path(args.cases).read_text())
+    comparison = COMPARISONS[approval["comparison"]]
+    cases_doc = load_cases(approval, args.cases)
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     frontends = {v: json.loads(pathlib.Path(getattr(args, f"frontend_{v}")).read_text()) for v in approval["variants"]}
@@ -224,7 +292,8 @@ def paid(args):
         store = budget.MemoryBudgetStore()
         meter = Meter()
         client = meter.wrap(anthropic.Anthropic(api_key=key, max_retries=0))
-        state[v] = {"store": store, "meter": meter, "client": client, "transcripts": {}, "stopped": None}
+        state[v] = {"store": store, "meter": meter, "client": client, "transcripts": {}, "stopped": None,
+                    "turn_metrics": []}
     # Alternate variants turn by turn, so a run that stops early (cap, API
     # error) leaves both variants with the same coverage, and both see live
     # data at nearly the same moment. Any budget refusal or API error stops
@@ -239,21 +308,34 @@ def paid(args):
                 break
             for v in approval["variants"]:
                 s = state[v]
+                calls0, usd0, t0 = len(s["meter"].calls), s["meter"].usd, time.time()
                 with mock.patch.object(budget, "_store", s["store"]), \
                      mock.patch.object(budget, "DAILY_LIMIT_MICRO", int(cap_usd * budget.USD)), \
                      mock.patch.object(budget, "day_key", lambda now=None, _v=v: f"eval:{approval['run_id']}:{_v}"):
-                    status, info = run_turn(v, text, cases_doc, frontends[v], cache, s["client"], outs[v])
+                    status, info = run_turn(v, text, cases_doc, frontends[v], cache, s["client"], outs[v],
+                                            comparison[v])
+                last = outs[v]["turns"][-1] if outs[v]["turns"] else {}
+                s["turn_metrics"].append({
+                    "case": case["id"], "turn": i, "status": status,
+                    "model_rounds": len(s["meter"].calls) - calls0,
+                    "tool_calls": len(last.get("tools") or []),
+                    "rounds_exhausted": "maximum rounds" in (last.get("reply") or ""),
+                    "no_final_text": status == "ok" and (not (last.get("reply") or "").strip()
+                                                         or (last.get("reply") or "").startswith("[error]")),
+                    "seconds": round(time.time() - t0, 1),
+                    "usd": round(s["meter"].usd - usd0, 4)})
                 if status != "ok":
                     s["stopped"] = case["id"]
                     run_stop = {"reason": status, "detail": info, "case": case["id"], "turn": i, "variant": v}
                     break
     cache.save()
     drift = audit_drift(cache)
-    parity = frontend_parity(frontends)
+    parity = frontend_parity(frontends, comparison["app_edits"])
     ledger = {v: {"usd": round(s["meter"].usd, 4), "cap_usd": cap_usd, "model_calls": len(s["meter"].calls),
                   "input_tokens": sum(c["input_tokens"] for c in s["meter"].calls),
                   "output_tokens": sum(c["output_tokens"] for c in s["meter"].calls),
-                  "stopped_at_case": s["stopped"]} for v, s in state.items()}
+                  "stopped_at_case": s["stopped"], "turns": s["turn_metrics"]} for v, s in state.items()}
+    ledger["comparison"] = approval["comparison"]
     ledger["tool_cache"] = {"entries": len(cache.entries), "live_misses": cache.misses}
     ledger["evidence"] = {"drift_audit": drift, "frontend_parity": parity}
     ledger["run_stopped"] = run_stop
@@ -295,13 +377,9 @@ def audit_drift(cache: "ToolCache") -> dict:
             "errors": errors}
 
 
-A9 = ("When evaluating trades give a clear verdict.", "When he asks for a verdict, give a clear one.")
-A10 = ("so a live lookup OVERRIDES it: call ",
-       "so when one of those facts matters to your answer, a live lookup overrides it: call ")
-
-
-def frontend_parity(frontends: dict) -> dict:
-    """The two app captures must differ only by the A9/A10 sentences.
+def frontend_parity(frontends: dict, edits=(A9, A10)) -> dict:
+    """The two app captures must differ only by the comparison's approved
+    app edits (Phase A: A9/A10; B1: the length line).
 
     Both are captured from live Sleeper seconds apart; if league data changed in
     between, the variants would see different rosters. Normalise the two
@@ -311,12 +389,13 @@ def frontend_parity(frontends: dict) -> dict:
         return {"checked": False}
 
     def norm(cap):
-        text = json.dumps({k: cap[k] for k in ("liveSystemPrompt", "contexts")}, sort_keys=True)
-        for old, new in (A9, A10):
+        text = json.dumps({k: cap[k] for k in ("liveSystemPrompt", "contexts")}, sort_keys=True, ensure_ascii=False)
+        for old, new in edits:
             text = text.replace(old, new)
         return text
 
-    return {"checked": True, "identical_except_phase_a": norm(frontends["baseline"]) == norm(frontends["candidate"])}
+    same = norm(frontends["baseline"]) == norm(frontends["candidate"])
+    return {"checked": True, "identical_except_approved_edits": same}
 
 # ── smoke ───────────────────────────────────────────────────────────────────
 def smoke(args):
@@ -347,7 +426,11 @@ def smoke(args):
     call("get_league_info", {})
     if pid:
         call("get_player_news", {"sleeper_id": pid})
-        call("get_player_stats", {"sleeper_id": pid, "games": 3})
+        stats = call("get_player_stats", {"sleeper_id": pid, "games": 3})
+        # Per-game lines come from ESPN $ref links; check they resolve from this
+        # runner, since an empty list would look like "no recent games".
+        results.append({"tool": "get_player_stats game lines", "ok": bool((stats or {}).get("recent_games")),
+                        "ms": 0, "detail": "" if (stats or {}).get("recent_games") else "no per-game lines"})
         if pid2:
             call("evaluate_trade", {"team_a_sends": [pid], "team_b_sends": [pid2]})
     else:
@@ -369,7 +452,7 @@ def scan_for_credentials(out_dir: pathlib.Path) -> None:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["smoke", "paid"])
+    ap.add_argument("mode", choices=["smoke", "paid", "spec"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--approval")
     ap.add_argument("--cases", default=str(HERE / "cases.json"))
@@ -377,7 +460,8 @@ def main():
     ap.add_argument("--frontend-candidate")
     args = ap.parse_args()
     try:
-        rc = smoke(args) if args.mode == "smoke" else (paid(args) or 0)
+        rc = (smoke(args) if args.mode == "smoke" else capture_spec(args) if args.mode == "spec"
+              else (paid(args) or 0))
     except SystemExit:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -385,7 +469,8 @@ def main():
         # traceback that could carry roster or transcript content.
         print(f"evaluation failed: {type(exc).__name__}", file=sys.stderr)
         rc = 1
-    scan_for_credentials(pathlib.Path(args.out))
+    out = pathlib.Path(args.out)
+    scan_for_credentials(out if out.is_dir() else out.parent)
     return rc
 
 

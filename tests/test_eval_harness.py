@@ -74,9 +74,10 @@ class HarnessTestCase(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def write_approval(self, cap):
+    def write_approval(self, cap, **extra):
         self.approval.write_text(json.dumps({"run_id": "t1", "approved_by": "test", "approved_on": "test",
-                                             "cap_usd_per_variant": cap, "variants": ["baseline", "candidate"]}))
+                                             "cap_usd_per_variant": cap, "variants": ["baseline", "candidate"],
+                                             **extra}))
 
     def run_paid(self, cases=None, env_key="not-a-real-key"):
         cases_path = self.dir / "cases.json"
@@ -152,13 +153,16 @@ class SameExecutionPathTest(HarnessTestCase):
         for b, c in zip(base.creates, cand.creates):
             for k in ("model", "max_tokens", "messages"):
                 self.assertEqual(b[k], c[k])
+            # The phase-a comparison runs both variants on the tool definitions
+            # as deployed through Phase A (B1 has its own comparison).
             self.assertEqual(hashlib.sha256(json.dumps(b["tools"], sort_keys=True).encode()).hexdigest(),
-                             hashlib.sha256(json.dumps(api.CHAT_TOOLS, sort_keys=True).encode()).hexdigest())
+                             hashlib.sha256(json.dumps(run_eval.PRE_B1_TOOLS, sort_keys=True).encode()).hexdigest())
             self.assertEqual(b["tools"], c["tools"])
             self.assertNotEqual(b["system"], c["system"])
         today = base.creates[0]["system"].split("Today's date is ")[1][:10]
         self.assertTrue(base.creates[0]["system"].startswith(baseline_chat_prompt.CHAT_SYSTEM_PROMPT.format(today=today)))
-        self.assertTrue(cand.creates[0]["system"].startswith(chat_prompt.CHAT_SYSTEM_PROMPT.format(today=today)))
+        from evals import b1_baseline_chat_prompt as phase_a_deployed
+        self.assertTrue(cand.creates[0]["system"].startswith(phase_a_deployed.CHAT_SYSTEM_PROMPT.format(today=today)))
 
     def test_branch_cases_continue_from_the_variants_own_reply(self):
         self.run_paid()
@@ -314,13 +318,20 @@ class EvidenceChecksTest(unittest.TestCase):
                 out = run_eval.audit_drift(cache)
         self.assertEqual(out, {"rechecked": 2, "changed": 1, "changed_tools": ["get_player_stats"], "errors": 0})
 
-    def test_frontend_parity_allows_only_the_phase_a_sentences(self):
-        base = json.loads((SNAP / "baseline" / "frontend_capture.json").read_text())
-        cand = json.loads((SNAP / "candidate" / "frontend_capture.json").read_text())
-        self.assertTrue(run_eval.frontend_parity({"baseline": base, "candidate": cand})["identical_except_phase_a"])
-        drifted = json.loads(json.dumps(cand))
+    def test_frontend_parity_allows_only_the_approved_app_edits(self):
+        cap = {v: json.loads((SNAP / v / "frontend_capture.json").read_text())
+               for v in ("baseline", "production", "candidate")}
+        key = "identical_except_approved_edits"
+        phase_a = {"baseline": cap["baseline"], "candidate": cap["production"]}
+        b1 = {"baseline": cap["production"], "candidate": cap["candidate"]}
+        self.assertTrue(run_eval.frontend_parity(phase_a, run_eval.COMPARISONS["phase-a"]["app_edits"])[key])
+        self.assertTrue(run_eval.frontend_parity(b1, run_eval.COMPARISONS["b1"]["app_edits"])[key])
+        # Each comparison allows only its own edits.
+        self.assertFalse(run_eval.frontend_parity(b1, run_eval.COMPARISONS["phase-a"]["app_edits"])[key])
+        drifted = json.loads(json.dumps(cap["candidate"]))
         drifted["liveSystemPrompt"] = drifted["liveSystemPrompt"].replace("Kyle Williams", "Someone Else")
-        self.assertFalse(run_eval.frontend_parity({"baseline": base, "candidate": drifted})["identical_except_phase_a"])
+        self.assertFalse(run_eval.frontend_parity({"baseline": cap["production"], "candidate": drifted},
+                                                  run_eval.COMPARISONS["b1"]["app_edits"])[key])
 
 
 class LedgerIsPublicSafeTest(HarnessTestCase):
@@ -346,3 +357,141 @@ class LedgerIsPublicSafeTest(HarnessTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class B1ComparisonTest(HarnessTestCase):
+    """B1 compares the deployed Phase A prompt and tool definitions with B1's."""
+
+    def test_each_variant_gets_its_own_prompt_and_tool_definitions(self):
+        self.write_approval(3, comparison="b1")
+        self.run_paid()
+        base, cand = FakeAnthropic.instances
+        self.assertEqual(base.creates[0]["tools"], run_eval.PRE_B1_TOOLS)
+        self.assertEqual(cand.creates[0]["tools"], api.CHAT_TOOLS)
+        self.assertNotIn("HOW TO EVALUATE", base.creates[0]["system"])
+        self.assertIn("HOW TO EVALUATE", cand.creates[0]["system"])
+        self.assertIn("HOW TO READ HIS MESSAGE", base.creates[0]["system"])   # deployed Phase A, not pre-A
+
+    def test_phase_a_comparison_is_unchanged_by_b1(self):
+        self.run_paid()                                    # no comparison field: phase-a
+        base, cand = FakeAnthropic.instances
+        self.assertNotIn("HOW TO READ HIS MESSAGE", base.creates[0]["system"])
+        self.assertIn("HOW TO READ HIS MESSAGE", cand.creates[0]["system"])
+        self.assertNotIn("HOW TO EVALUATE", cand.creates[0]["system"])
+        self.assertEqual(cand.creates[0]["tools"], run_eval.PRE_B1_TOOLS)
+
+    def test_unknown_comparison_refused(self):
+        self.write_approval(3, comparison="nope")
+        with self.assertRaises(SystemExit):
+            self.run_paid()
+        self.assertEqual(FakeAnthropic.instances, [])
+
+    def test_per_turn_rounds_cost_and_latency_are_recorded(self):
+        self.write_approval(3, comparison="b1")
+        ledger = self.run_paid()
+        self.assertEqual(ledger["comparison"], "b1")
+        for v in ("baseline", "candidate"):
+            turns = ledger[v]["turns"]
+            self.assertEqual([(t["case"], t["turn"]) for t in turns], [("C1", 1), ("C1", 2), ("C2", 1)])
+            for t in turns:
+                with self.subTest(variant=v, turn=t):
+                    self.assertEqual((t["status"], t["model_rounds"], t["tool_calls"]), ("ok", 2, 1))
+                    self.assertFalse(t["rounds_exhausted"])
+                    self.assertFalse(t["no_final_text"])
+                    self.assertGreaterEqual(t["seconds"], 0)
+                    self.assertGreater(t["usd"], 0)
+
+
+class CaseSelectionTest(HarnessTestCase):
+    def test_case_ids_narrow_the_run(self):
+        self.write_approval(3, case_ids=["C1"])
+        ledger = self.run_paid()
+        self.assertEqual({t["case"] for t in ledger["baseline"]["turns"]}, {"C1"})
+
+    def test_unknown_case_id_refused(self):
+        self.write_approval(3, case_ids=["C9"])
+        with self.assertRaises(SystemExit):
+            self.run_paid()
+        self.assertEqual(FakeAnthropic.instances, [])
+
+
+class HeldOutTest(HarnessTestCase):
+    SECRET_TEXT = "Held-out secret trade text"
+
+    def run_with(self, value):
+        env = {run_eval.HELDOUT_ENV: value} if value is not None else {}
+        with mock.patch.dict(os.environ, env, clear=False):
+            if value is None:
+                os.environ.pop(run_eval.HELDOUT_ENV, None)
+            return self.run_paid()
+
+    def test_included_only_from_the_environment(self):
+        self.write_approval(3, include_heldout=True)
+        ledger = self.run_with(json.dumps({"cases": [{"id": "H1", "turns": [self.SECRET_TEXT]}]}))
+        self.assertIn("H1", {t["case"] for t in ledger["candidate"]["turns"]})
+        self.assertNotIn(self.SECRET_TEXT, (self.dir / "out" / "ledger.json").read_text())
+
+    def test_missing_held_out_refuses_before_any_call(self):
+        self.write_approval(3, include_heldout=True)
+        with self.assertRaises(SystemExit):
+            self.run_with(None)
+        self.assertEqual(FakeAnthropic.instances, [])
+
+    def test_malformed_held_out_refuses_without_echoing_it(self):
+        self.write_approval(3, include_heldout=True)
+        for bad in ("not json " + self.SECRET_TEXT, json.dumps({"cases": [{"id": "C5", "turns": [self.SECRET_TEXT]}]})):
+            with self.subTest(bad=bad[:12]):
+                with self.assertRaises(SystemExit) as cm:
+                    self.run_with(bad)
+                self.assertNotIn(self.SECRET_TEXT, str(cm.exception))
+        self.assertEqual(FakeAnthropic.instances, [])
+
+
+
+class B1WorkflowTest(unittest.TestCase):
+    WF = (pathlib.Path(__file__).resolve().parent.parent / ".github" / "workflows" / "b1-eval.yml").read_text()
+
+    def test_same_spend_guards_as_phase_a(self):
+        self.assertIn("branches: [claude/b1-football-reasoning]", self.WF)
+        self.assertIn("github.run_attempt == 1", self.WF)
+        self.assertIn("--diff-filter=A ", self.WF)
+        self.assertNotIn("pull_request", self.WF)
+
+    def test_only_sealed_results_and_smoke_status_are_uploaded(self):
+        self.assertEqual(self.WF.count("actions/upload-artifact"), 2)
+        self.assertIn("{ name: eval-results-sealed, path: _eval_upload,", self.WF)
+        self.assertIn("{ name: smoke, path: _eval_out/smoke,", self.WF)
+        self.assertIn("rm -rf _eval_out", self.WF)
+
+    def test_held_out_secret_reaches_only_the_two_paid_steps(self):
+        self.assertEqual(self.WF.count("secrets.EVAL_HELDOUT_CASES"), 2)
+        checks = self.WF[self.WF.index("  checks:"):self.WF.index("  paid:")]
+        self.assertNotIn("EVAL_HELDOUT_CASES", checks)
+
+    def test_baseline_app_is_production_main(self):
+        self.assertIn("GM_PRODUCTION_REF: dbbe7019e63d7c9f07e5fcee6559c5b2485a2dee", self.WF)
+        paid = self.WF[self.WF.index("  paid:"):]
+        self.assertIn('ref: "${{ env.GM_PRODUCTION_REF }}", path: _gm_baseline', paid)
+
+
+class CaptureSpecTest(unittest.TestCase):
+    def test_spec_carries_selected_and_held_out_turns_and_the_approvals_intel(self):
+        with tempfile.TemporaryDirectory() as td:
+            ap = pathlib.Path(td, "a.json")
+            ap.write_text(json.dumps({"run_id": "s1", "approved_by": "t", "approved_on": "t", "cap_usd_per_variant": 1,
+                                      "variants": ["baseline", "candidate"], "comparison": "b1",
+                                      "cases_file": "evals/cases_b1.json", "case_ids": ["T1"],
+                                      "intel_file": "evals/eval_intel_b1.json", "include_heldout": True}))
+            out = pathlib.Path(td, "spec.json")
+            held = json.dumps({"cases": [{"id": "H1", "turns": ["held-out turn"]}]})
+            with mock.patch.dict(os.environ, {run_eval.HELDOUT_ENV: held}):
+                run_eval.capture_spec(mock.Mock(approval=str(ap), cases=str(run_eval.HERE / "cases.json"), out=str(out)))
+            spec = json.loads(out.read_text())
+        t1 = json.loads((run_eval.HERE / "cases_b1.json").read_text())["cases"][0]["turns"]
+        self.assertEqual(spec["messages"], t1 + ["held-out turn"])
+        self.assertEqual(list(spec["intel"]), ["914199171593240576"])
+        self.assertEqual(spec["intel"]["914199171593240576"]["name"], "Dale")
+
+    def test_b1_cases_never_name_the_real_partner(self):
+        text = (run_eval.HERE / "cases_b1.json").read_text() + (run_eval.HERE / "eval_intel_b1.json").read_text()
+        self.assertNotIn("Cole", text)

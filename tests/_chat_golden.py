@@ -9,6 +9,7 @@ Nothing here touches the network.
 """
 import hashlib
 import json
+import pathlib
 from unittest import mock
 
 from anthropic.types import Message
@@ -101,6 +102,9 @@ def _norm(kw):
     return out
 
 
+PRE_B1_TOOLS = json.loads((pathlib.Path(__file__).resolve().parent.parent / "evals" / "b1_baseline_tools.json").read_text())
+
+
 def record(scenario_name: str, today: str) -> dict:
     sc = SCENARIOS[scenario_name]
     log, tools_run = [], []
@@ -115,8 +119,13 @@ def record(scenario_name: str, today: str) -> dict:
     chat_guard._hits.clear()
     # The recording pins the pre-Phase-A prompt, so replay with that text:
     # this test is about the execution path, not the wording.
+    # Same for the tool definitions: B1 reworded their descriptions, so the
+    # replay uses the definitions as they were (evals/b1_baseline_tools.json,
+    # identical to the recording's, pinned by its tools_sha256).
     with mock.patch.object(chat_prompt, "CHAT_SYSTEM_PROMPT", baseline.CHAT_SYSTEM_PROMPT), \
          mock.patch.object(chat_prompt, "_conversation_stance", baseline._conversation_stance), \
+         mock.patch.object(api, "CHAT_TOOLS", PRE_B1_TOOLS), \
+         mock.patch.object(api, "_CHAT_TOOLS_JSON", json.dumps(PRE_B1_TOOLS)), \
          mock.patch.object(api, "_anthropic_client", fake_client), \
          mock.patch.object(api, "_execute_chat_tool", fake_tool), \
          mock.patch.object(chat_guard, "SHARED_SECRET", ""):

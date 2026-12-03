@@ -73,3 +73,38 @@ The cap is clamped to `HARD_CAP_USD` ($3) in code, whatever the file says.
 Both variants share one cache of tool responses. The first identical call
 goes live; every later one replays the recorded response. Turns alternate
 between variants, so a run cut short leaves both with equal coverage. The cache is saved with the results.
+
+## B1 (football reasoning)
+
+**What's compared.** The `b1` comparison sets Phase A as deployed against B1:
+- **Baseline:** `evals/b1_baseline_chat_prompt.py`, a verbatim copy of `chat_prompt.py` at f3ed767, with the tool definitions as deployed (`evals/b1_baseline_tools.json`). Its app text comes from gm-command `main`.
+- **Candidate:** `chat_prompt.py` and `api.CHAT_TOOLS` on this branch. Its app text comes from the gm-command B1 branch.
+
+Both variants run on corrected data, because this branch pins the dynasty-core stats fix. The only differences between them are the prompt text and the tool descriptions.
+
+**Cases.** `evals/cases_b1.json` holds three cases:
+- **T1:** the six-player trade, cold, then the user's argument.
+- **J1:** the offensive-environment argument.
+- **P1:** a proportion control.
+
+The partner is "Dale", a synthetic name (`evals/eval_intel_b1.json`). An approval chooses cases with `case_ids`, so the trade can run first.
+
+**The held-out case** is never committed. It arrives through the `EVAL_HELDOUT_CASES` repository secret as `{"cases": [{"id": "H1", "turns": ["..."]}]}`, and only when the approval sets `include_heldout: true`. The harness never prints it. Every file that contains it is sealed before upload.
+
+**Workflow.** `.github/workflows/b1-eval.yml` runs on pushes to `claude/b1-football-reasoning`, with the same spend guards as Phase A:
+- the paid job runs only on a newly added approval file, and only on a run's first attempt;
+- the harness refuses consumed run ids;
+- spend is capped at min(cap, $3) per variant;
+- the client makes no retries, and the run stops on the first error.
+
+**What the ledger records.** Spend, tokens and the tool-cache summary, plus per turn: model rounds, tool calls, whether the 5-round limit was hit, whether there was no final text, seconds, and dollars. It never records case text.
+
+**Sealing.** Results are sealed to a new key (`evals/results_pubkey.pem`), rotated for B1. Its private half stays in the Claude session's scratchpad. Bundles sealed for Phase A still need the owner's Phase A key.
+
+Example approval (tranche 1: the trade only):
+
+```json
+{"run_id": "b1-1", "approved_by": "owner (in chat)", "approved_on": "YYYY-MM-DD",
+ "cap_usd_per_variant": 2.5, "variants": ["baseline", "candidate"], "comparison": "b1",
+ "cases_file": "evals/cases_b1.json", "case_ids": ["T1"], "intel_file": "evals/eval_intel_b1.json"}
+```

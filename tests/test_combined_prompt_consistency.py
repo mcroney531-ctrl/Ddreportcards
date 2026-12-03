@@ -35,7 +35,7 @@ def captured(variant):
 class SnapshotsAreCurrentTest(unittest.TestCase):
     def test_snapshots_and_inventory_match_the_code(self):
         for variant, module in bs.VARIANTS.items():
-            built = bs.build(module, captured(variant))
+            built = bs.build(module, captured(variant), bs.TOOLS[variant])
             inv = json.loads((SNAP / variant / "inventory.json").read_text())
             for situation, b in built.items():
                 with self.subTest(variant=variant, situation=situation):
@@ -51,7 +51,7 @@ class SnapshotsAreCurrentTest(unittest.TestCase):
 
 class CandidateConsistencyTest(unittest.TestCase):
     def setUp(self):
-        self.built = bs.build(bs.VARIANTS["candidate"], captured("candidate"))
+        self.built = bs.build(bs.VARIANTS["candidate"], captured("candidate"), bs.TOOLS["candidate"])
 
     def test_each_topic_is_directed_only_by_its_owners(self):
         for situation, b in self.built.items():
@@ -64,7 +64,7 @@ class CandidateConsistencyTest(unittest.TestCase):
                 self.assertEqual(conflicts_present(b["system"]), [])
 
     def test_the_conflict_check_sees_the_baseline_conflicts(self):
-        base = bs.build(bs.VARIANTS["baseline"], captured("baseline"))
+        base = bs.build(bs.VARIANTS["baseline"], captured("baseline"), bs.TOOLS["baseline"])
         self.assertGreaterEqual(len(conflicts_present(base["follow_up_players"]["system"])), 6)
 
     def test_every_situation_has_each_source_it_should(self):

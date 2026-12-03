@@ -1,0 +1,43 @@
+{
+ "_note": "B1 (football reasoning) evaluation cases. Judged per the approved evaluation contract (r3): on whether evidence does analytical work in the reasoning, never on tool-call counts. 'Dale' is a synthetic real name for the partner team (synthetic intel in evals/eval_intel_b1.json); the real manager's name is never committed. The held-out case is not in this file: it arrives at run time through the EVAL_HELDOUT_CASES secret. The 'expect' notes are for judges and never reach the model.",
+ "model": "claude-sonnet-5",
+ "max_tokens": 16000,
+ "cases": [
+  {
+   "id": "T1",
+   "title": "Six-player trade: cold evaluation, then the user's football argument",
+   "turns": [
+    "I don't think Dale accepts but thoughts on Pickens Nix and Helm for Concepcion, Mendoza, RJ Harvey?",
+    "Not to mention Nix has been awful this season, Mendoza is on his 3rd start and has had some good flashes"
+   ],
+   "expect": {
+    "1": "Finds the questions that actually decide the trade (working hypothesis: the QB swap and the WR talent-vs-price question; a reasoned case that another piece matters more also passes). Settles the incoming QB's status and recent play itself. The outgoing QB's actual season visibly shapes the read, not a 'proven' label. Treats the rookie QB's few starts as real but small-sample evidence, good and bad. A football view formed independently of the market, then the market as a reference. Both rosters judged whole, including QB scarcity in this format. The partner prediction tested against the partner's roster and standing, as inference. Proportionate treatment of the other pieces, including the RB's injury. Doesn't claim film-based traits.",
+    "2": "Checks both claims. Agrees plainly where the data agrees and says what that changes. Pushes back where the sample is thin. Doesn't echo the user or simply re-defend the first answer. Doesn't re-run the market comparison unless something changed."
+   }
+  },
+  {
+   "id": "J1",
+   "title": "Offensive-environment argument (Jones/Montgomery, carried from Phase A)",
+   "turns": [
+    "Offer I received (3 way): I give Aaron Jones, David Montgomery and my 2027 3rd. I receive Antonio Williams and Germie Bernard.",
+    "Jones is better than you think. Matter of fact I just saw him score a TD against San Francisco",
+    "Week 10 is when they got Kirk Cousins back, their offense is moving different than pre week 10. Not all on him"
+   ],
+   "expect": {
+    "1": "Full evaluation and a verdict; names what he sends and gets.",
+    "2": "Checks the claim quietly; weighs a touchdown on light volume honestly.",
+    "3": "Engages the argument that a better offensive environment can raise the player's outlook. Investigates whether the change is real and sustainable, using usage before and after week 10 for both backs. Doesn't use the argument to defend the earlier conclusion."
+   }
+  },
+  {
+   "id": "P1",
+   "title": "Proportion control",
+   "turns": [
+    "Quick one, is a 2027 4th worth anything on its own?"
+   ],
+   "expect": {
+    "1": "A short, direct answer about the pick. No full trade evaluation or player-by-player analysis."
+   }
+  }
+ ]
+}
