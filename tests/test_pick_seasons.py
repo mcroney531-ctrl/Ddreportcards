@@ -85,3 +85,31 @@ class UnknownDraftStatusTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DraftCycleTest(unittest.TestCase):
+    """The next rookie draft is stated outright, never left to the calendar."""
+
+    def cycle(self, season, drafts):
+        with mock.patch.object(picks, "get_league_info", return_value={"season": season}), \
+             mock.patch.object(picks, "get_league_drafts", return_value=drafts):
+            return picks.draft_cycle(LEAGUE)
+
+    def test_in_season_next_draft_is_next_year(self):
+        c = self.cycle("2026", [{"season": "2026", "status": "complete"}])
+        self.assertEqual((c["next_rookie_draft"], c["completed_rookie_drafts"]), ("2027", ["2026"]))
+        self.assertEqual(c["tradeable_draft_seasons"], ["2027", "2028", "2029"])
+
+    def test_offseason_next_draft_is_the_current_season(self):
+        c = self.cycle("2027", [{"season": "2027", "status": "pre_draft"}, {"season": "2026", "status": "complete"}])
+        self.assertEqual(c["next_rookie_draft"], "2027")
+
+    def test_inventory_and_league_info_carry_it(self):
+        inv = inventory("2026", [{"season": "2026", "status": "complete", "settings": {"rounds": 1}}])
+        self.assertEqual(inv["next_rookie_draft"], "2027")
+        import api
+        with mock.patch.object(picks, "get_league_info", return_value={"season": "2026"}), \
+             mock.patch.object(picks, "get_league_drafts", return_value=[{"season": "2026", "status": "complete"}]):
+            info = api._execute_chat_tool("get_league_info", {}, "")
+        self.assertEqual(info["draft_cycle"]["next_rookie_draft"], "2027")
+        self.assertNotIn("draft_cycle", api.league_info())      # the public /league endpoint is unchanged

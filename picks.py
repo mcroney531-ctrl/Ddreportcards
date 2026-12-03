@@ -100,6 +100,30 @@ def _future_seasons(league_id: str, traded: list[dict]) -> list[str]:
     return sorted(keep)
 
 
+def draft_cycle(league_id: str) -> dict:
+    """The authoritative draft calendar for this league, from Sleeper.
+
+    "Next draft" is easy to get wrong from the calendar alone. In December
+    2026 the 2026 rookie draft is long over and the next one is 2027, while a
+    model reasoning from "it's 2026" will say "the 2026 draft". This states
+    it outright, so nothing has to be inferred."""
+    try:
+        current = int(get_league_info(league_id).get("season"))
+    except Exception:  # noqa: BLE001
+        return {"available": False, "reason": "league season unavailable"}
+    done = sorted(_completed_draft_seasons(league_id))
+    upcoming = [s for s in _future_seasons(league_id, []) if s.isdigit()]
+    return {
+        "available": True,
+        "league_season": str(current),
+        "next_rookie_draft": upcoming[0] if upcoming else None,
+        "completed_rookie_drafts": done,
+        "tradeable_draft_seasons": upcoming,
+        "note": ("Picks are named by the year of the draft they're used in. The next rookie draft is "
+                 "next_rookie_draft; picks from completed drafts no longer exist."),
+    }
+
+
 def _standings(rosters: list[dict]) -> dict[int, dict]:
     """Current record and league position, by roster_id.
 
@@ -227,6 +251,7 @@ def build_pick_inventory(league_id: str) -> dict:
 
     return {
         "league_id": league_id,
+        "next_rookie_draft": next((s for s in seasons if s.isdigit()), None),
         "seasons": seasons,
         "rounds_per_draft": rounds,
         "draft_order": "reverse standings, no lottery",
@@ -243,6 +268,7 @@ def picks_for_owner(league_id: str, owner: str) -> dict:
         if (team["owner"] or "").lower() == target:
             return {
                 "owner": team["owner"],
+                "next_rookie_draft": inv["next_rookie_draft"],
                 "seasons": inv["seasons"],
                 "rounds_per_draft": inv["rounds_per_draft"],
                 "draft_order": inv["draft_order"],
