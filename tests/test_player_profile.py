@@ -20,26 +20,43 @@ QB_SEASON = {"splits": {"categories": [
     _cat("rushing", rushingAttempts=9.0, rushingYards=57.0),
     _cat("defensive", sacks=0.0), _cat("defensiveInterceptions", interceptions=0.0),
 ]}}
-GAMES = {  # event ref -> (date, name, stats or None if didn't play)
-    "e1": ("2026-10-11", "LV @ NE", {"passingAttempts": 8.0, "passingYards": 48.0}),
-    "e2": ("2026-10-18", "LV @ KC", None),
-    "e3": ("2026-10-25", "DEN @ LV", {"passingAttempts": 0.0}),
-    "e4": ("2026-11-15", "SEA @ LV", {"passingAttempts": 29.0, "passingYards": 143.0, "sacks": 6.0}),
-    "e5": ("2026-11-22", "LV @ DEN", {"passingAttempts": 37.0, "passingYards": 267.0, "passingTouchdowns": 3.0}),
-    "e6": ("2026-11-30", "LV @ CLE", {"passingAttempts": 15.0, "passingYards": 174.0, "passingTouchdowns": 1.0}),
+# Event id -> (date, matchup, his entry). Entry: a stat dict (played), "nostats"
+# (on the game record without stats) or None (no record: not in his log).
+GAMES = {
+    "101": ("2026-10-11", "LV @ NE", {"passingAttempts": 8.0, "completions": 5.0, "passingYards": 48.0}),
+    "102": ("2026-10-18", "LV @ KC", "nostats"),
+    "103": ("2026-10-25", "DEN @ LV", {"passingAttempts": 0.0}),
+    "104": ("2026-11-01", "LV @ NYJ", None),
+    "105": ("2026-11-15", "SEA @ LV", {"passingAttempts": 29.0, "completions": 17.0, "passingYards": 143.0, "sacks": 6.0}),
+    "106": ("2026-11-22", "LV @ DEN", {"passingAttempts": 37.0, "completions": 18.0, "passingYards": 267.0,
+                                       "passingTouchdowns": 3.0, "interceptions": 1.0, "sacks": 5.0}),
+    "107": ("2026-11-30", "LV @ CLE", {"passingAttempts": 15.0, "completions": 11.0, "passingYards": 174.0,
+                                       "passingTouchdowns": 1.0, "sacks": 6.0}),
+    "108": ("2099-01-01", "LV @ KC", None),                     # future: not in the window
 }
+EV = "http://sports.core.api.espn.com/v2/sports/football/leagues/nfl/events/{}?lang=en"
 LOG = {"events": {"items": [
-    {"played": GAMES[k][2] is not None, "event": {"$ref": f"http://x/{k}"},
-     **({"statistics": {"$ref": f"http://x/{k}/stats"}} if GAMES[k][2] is not None else {})} for k in GAMES]}}
+    {"played": isinstance(v[2], dict), "event": {"$ref": EV.format(k)},
+     **({"statistics": {"$ref": EV.format(k) + "/stats"}} if isinstance(v[2], dict) else {})}
+    for k, v in GAMES.items() if v[2] is not None]}}
 
 
 def detail(url):
     assert url.startswith("https://"), "ESPN $refs must be fetched over https"
-    key = url.split("/")[3]
+    key = url.split("/events/")[1].split("?")[0]
     date, name, stats = GAMES[key]
     if url.endswith("/stats"):
         return {"splits": {"categories": [_cat("passing", **stats)]}}
     return {"date": date + "T20:00Z", "shortName": name, "week": {"$ref": "x/weeks/10/"}}
+
+
+def http_get(url, params=None, timeout=None):
+    r = mock.Mock()
+    if "/teams/" in url and url.endswith("/events"):
+        r.json.return_value = {"items": [{"$ref": EV.format(k)} for k in GAMES]}
+    else:
+        r.json.return_value = {"draft": {"year": 2026, "round": 1, "selection": 1}, "experience": {"years": 0}}
+    return r
 
 
 META = {"13269": {"full_name": "Fernando Mendoza", "position": "QB", "team": "LV", "age": 23, "years_exp": 0,
@@ -49,8 +66,6 @@ META = {"13269": {"full_name": "Fernando Mendoza", "position": "QB", "team": "LV
 
 class ProfileTest(unittest.TestCase):
     def setUp(self):
-        athlete = mock.Mock()
-        athlete.json.return_value = {"draft": {"year": 2026, "round": 1, "selection": 1}, "experience": {"years": 0}}
         self.patches = [
             mock.patch.object(api, "get_all_players", return_value=META),
             mock.patch.object(api, "_espn_athlete_id", side_effect=lambda sid, m=None: "999" if sid == "13269" else None),
@@ -58,7 +73,7 @@ class ProfileTest(unittest.TestCase):
             mock.patch.object(espn, "get_season_statistics", return_value=QB_SEASON),
             mock.patch.object(espn, "get_event_log", return_value=LOG),
             mock.patch.object(espn, "get_injury_detail", side_effect=detail),
-            mock.patch.object(pp.httpx, "get", return_value=athlete),
+            mock.patch.object(pp.httpx, "get", side_effect=http_get),
             mock.patch.object(news, "player_headlines", return_value={"available": False, "reason": "test"}),
         ]
         for p in self.patches:
@@ -79,26 +94,37 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(s["interceptions"], 1)              # passing, not the defensive zero
         self.assertEqual(s["qbr_espn"], 32.0)
 
-    def test_every_game_in_the_window_is_kept(self):
+    def test_window_is_the_teams_last_completed_games_with_his_status_in_each(self):
         r = self.p["recent"]
-        self.assertEqual(len(r["games"]), 6)
-        self.assertEqual(r["summary"], {"games_in_window": 6, "played": 5, "involved": 3,
-                                        "played_not_involved": 2, "did_not_play": 1})
-        self.assertEqual(r["involved_rule"], "passingAttempts >= 10 or rushingAttempts >= 5")
-        zero = next(g for g in r["games"] if g.get("date") == "2026-10-25")
-        self.assertEqual((zero["played"], zero["involved"], zero["line"]["passingAttempts"]), (True, False, 0.0))
-        dnp = next(g for g in r["games"] if g.get("date") == "2026-10-18")
-        self.assertEqual(dnp, {"played": False, "date": "2026-10-18", "game": "LV @ KC", "week": 10})
+        self.assertEqual(r["window_source"], "team schedule")
+        self.assertEqual([g["date"] for g in r["games"]],
+                         ["2026-10-18", "2026-10-25", "2026-11-01", "2026-11-15", "2026-11-22", "2026-11-30"])
+        self.assertEqual([g["status"] for g in r["games"]],
+                         ["no_stats", "played", "no_record", "played", "played", "played"])
+        self.assertEqual(r["summary"], {"games_in_window": 6, "played": 4, "involved": 3, "played_not_involved": 1,
+                                        "no_stats": 1, "no_record": 1})
+        zero = r["games"][1]
+        self.assertEqual((zero["involved"], zero["line"]["passingAttempts"]), (False, 0.0))   # kept, not filtered
+        self.assertIn("Not evidence about his role", r["status_meaning"]["no_record"])
 
-    def test_form_compares_last_appearances_with_season(self):
+    def test_form_is_dated_and_compares_efficiency_not_just_volume(self):
         f = self.p["form"]
         self.assertEqual(f["last_n_appearances"], 4)
+        self.assertEqual((f["window"]["from"], f["window"]["to"]), ("2026-10-25", "2026-11-30"))
+        self.assertIsInstance(f["window"]["days_since_latest_appearance"], int)
         self.assertEqual(f["per_game"]["passingAttempts"], {"last_n": 20.2, "season": 22.2})
+        # Weighted by totals: 46 completions / 81 attempts; 17 sacks / (81 + 17).
+        self.assertEqual(f["efficiency"]["completion_pct"]["last_n"], 56.8)
+        self.assertEqual(f["efficiency"]["sack_rate_pct"]["last_n"], 17.3)
+        self.assertEqual(f["efficiency"]["yards_per_attempt"], {"last_n": 7.21, "season": 7.1})
 
     def test_identity_role_and_health(self):
         self.assertEqual(self.p["identity"]["draft"], {"year": 2026, "round": 1, "overall_pick": 1})
         self.assertIn("a listing, not proof", self.p["role"]["note"])
-        self.assertEqual(self.p["role"]["position_group"][0]["name"], "Aidan O'Connell")
+        mate = self.p["role"]["position_group"][0]
+        self.assertEqual(mate["name"], "Aidan O'Connell")
+        # No ESPN id: usage is unknown, not zero.
+        self.assertEqual((mate["passingAttempts_per_game"], mate["usage_status"]), (None, "unknown: no ESPN athlete id"))
         self.assertEqual(self.p["missing"], [])
 
     def test_no_market_data_anywhere(self):

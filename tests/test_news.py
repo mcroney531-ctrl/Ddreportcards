@@ -137,6 +137,27 @@ class StoreAndCollectTest(unittest.TestCase):
         self.assertEqual(len(s.items), 1)
         self.assertFalse(s.get_health()["Bad"]["ok"])
 
+    def test_collections_never_overlap(self):
+        import threading
+        started, release = threading.Event(), threading.Event()
+
+        def slow_fetch(url):
+            started.set()
+            release.wait(5)
+            return rss()
+        th = threading.Thread(target=news.collect, args=(news.MemoryNewsStore(),),
+                              kwargs={"feeds": [("CBS", "https://slow")], "fetch": slow_fetch, "now": NOW})
+        th.start()
+        started.wait(5)
+        try:
+            self.assertEqual(news.collect(news.MemoryNewsStore(), feeds=[("CBS", "x")], fetch=lambda u: rss(), now=NOW),
+                             {"skipped": "collection already running"})
+        finally:
+            release.set()
+            th.join(5)
+        self.assertNotIn("skipped", news.collect(news.MemoryNewsStore(), feeds=[("CBS", "x")],
+                                                 fetch=lambda u: rss(), now=NOW))
+
     def test_collect_skips_without_a_store(self):
         news._set_store_for_tests(None)
         with mock.patch.dict(os.environ, {"GM_UPSTASH_REST_URL": "", "GM_UPSTASH_REST_TOKEN": ""}):

@@ -271,9 +271,26 @@ def _set_store_for_tests(s) -> None:
 
 
 # ── collection ──────────────────────────────────────────────────────────────
+_collect_lock = threading.Lock()
+
+
 def collect(target=None, feeds=FEEDS, fetch=fetch_feed, now: float | None = None) -> dict:
     """Fetch every feed once and store new items. Never raises. Returns a
-    per-feed summary (counts and error types only)."""
+    per-feed summary (counts and error types only).
+
+    Never overlaps itself. The caller's timeout stops WAITING, but it can't
+    stop the thread, so a collection that overruns could otherwise still be
+    running when the next one starts. A second call while one is in progress
+    returns {"skipped": "collection already running"} immediately."""
+    if not _collect_lock.acquire(blocking=False):
+        return {"skipped": "collection already running"}
+    try:
+        return _collect(target, feeds, fetch, now)
+    finally:
+        _collect_lock.release()
+
+
+def _collect(target, feeds, fetch, now):
     target = target if target is not None else store()
     now = time.time() if now is None else now
     summary = {}
