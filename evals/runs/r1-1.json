@@ -1,0 +1,15 @@
+{
+ "run_id": "r1-1",
+ "approved_by": "owner and GPT review (in chat): paid R1a/R1b evaluation only; R2/R3 held",
+ "approved_on": "2026-12-05",
+ "comparisons": ["r1a", "r1b"],
+ "source_snapshot": true,
+ "variants": ["baseline", "candidate"],
+ "cases_file": "evals/cases_b1.json",
+ "case_ids": ["T1", "F1"],
+ "intel_file": "evals/eval_intel_b1.json",
+ "cap_usd_per_variant": 2.5,
+ "cap_usd_total": 10,
+ "retries": "none; stop on first error; no further paid runs without new approval",
+ "scope": "T1 (six-player trade, then the follow-up on Nix/Mendoza) and F1 (narrow football control), for r1a and r1b on one frozen snapshot and clock. No live upstream reads during scoring."
+}
