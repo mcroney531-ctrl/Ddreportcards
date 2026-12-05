@@ -78,11 +78,18 @@ class AppInputsTest(unittest.TestCase):
         self.assertEqual(out["sleeper_recorded"], {"https://api.sleeper.app/v1/players/nfl": "{}"})
         self.assertEqual(out["now_ms"], int(AT * 1000))
 
-    def test_capture_serves_recorded_sleeper_freezes_the_clock_and_reports_live_reads(self):
+    def test_capture_serves_recorded_sleeper_freezes_the_clock_and_never_goes_live(self):
         js = (pathlib.Path(run_eval.__file__).parent / "frontend_capture.js").read_text()
         self.assertIn("ctx.clock.setFixedTime(new Date(spec.now_ms))", js)
         self.assertIn("spec.sleeper_recorded[key]", js)
-        self.assertIn("out.sleeper_live = sleeperLive", js)
+        frozen_branch = js.split("if (spec.sleeper_recorded) {")[1].split("if (!synthetic)")[0]
+        self.assertIn("route.abort()", frozen_branch)
+        self.assertNotIn("route.continue()", frozen_branch)
+        self.assertIn("out.sleeper_misses = sleeperMisses", js)
+
+    def test_crawl_records_the_apps_user_lookup(self):
+        src = (pathlib.Path(run_eval.__file__)).read_text()
+        self.assertIn('f"https://api.sleeper.app/v1/user/{api.LEAGUE[\'my_display_name\']}"', src)
 
 
 class R1ComparisonTest(HarnessTestCase):
@@ -151,12 +158,14 @@ class R2ComparisonTest(HarnessTestCase):
 
 
 class FrozenRunTest(HarnessTestCase):
-    def run_frozen(self, comparisons, entries=None, miss_in=None):
+    def run_frozen(self, comparisons, entries=None, miss_in=None, capture_misses=None, **approval):
+        capture_misses = capture_misses or {}
         snap = SourceSnapshot(entries or {"https://src/known|": {"status": 200, "body": "{}", "type": "j"}},
                               frozen_at=AT)
         path = self.dir / "snap.json.gz"
         snap.save(path)
-        self.write_approval(3, comparisons=comparisons, source_snapshot=True)
+        self.write_approval(approval.pop("cap", 2.5), comparisons=comparisons, source_snapshot=True,
+                            **({"cap_usd_total": 10} | approval))
         seen = {"today": [], "calendar": []}
         calls = []
 
@@ -170,10 +179,15 @@ class FrozenRunTest(HarnessTestCase):
             except httpx.ConnectError:
                 return {"error": "upstream unavailable"}
             return {"stub": name}
+        fronts = {}
+        for v in ("baseline", "candidate"):
+            fe = json.loads((SNAP / v / "frontend_capture.json").read_text())
+            fe["sleeper_misses"] = list(capture_misses.get(v, []))
+            fronts[v] = self.dir / f"fe.{v}.json"
+            fronts[v].write_text(json.dumps(fe))
         args = mock.Mock(approval=str(self.approval), cases=str(self.dir / "cases.json"), out=str(self.dir / "out"),
-                         snapshot=str(path),
-                         frontend_baseline=str(SNAP / "baseline" / "frontend_capture.json"),
-                         frontend_candidate=str(SNAP / "candidate" / "frontend_capture.json"))
+                         snapshot=str(path), frontend_baseline=str(fronts["baseline"]),
+                         frontend_candidate=str(fronts["candidate"]))
         (self.dir / "cases.json").write_text(json.dumps({"model": "claude-sonnet-5", "max_tokens": 16000,
                                                          "cases": [{"id": "C1", "turns": ["Offer: A for B"]}]}))
         real_build = run_eval.chat_prompt.build_chat_system
@@ -205,6 +219,20 @@ class FrozenRunTest(HarnessTestCase):
             self.assertEqual(c["evidence"]["drift_audit"], {"skipped": "sources frozen by snapshot"})
             self.assertTrue((self.dir / "out" / name / "blind_key.json").exists())
         self.assertNotIn("known", json.dumps(ledger))                     # no URLs in the public ledger
+        self.assertEqual(len(ledger["snapshot"]["sha256"]), 64)
+        self.assertEqual(ledger["clock_frozen_utc"], "2026-12-03T12:13:20Z")
+        prov = ledger["provenance"]
+        self.assertEqual((prov["model"], prov["cap_usd_per_variant"], prov["cap_usd_total"]),
+                         ("claude-sonnet-5", 2.5, 10))
+        self.assertGreater(ledger["spent_usd_total"], 0)
+        turn = ledger["comparisons"]["r1a"]["baseline"]["turns"][0]
+        self.assertEqual(turn["tools_used"], {"get_player_value": 1})
+        for name in ("r1a", "r1b"):
+            for letter in "AB":
+                answers = (self.dir / "out" / name / f"blind_answers.{letter}.json").read_text()
+                self.assertNotIn("tools", answers)
+                self.assertNotIn("get_player_value", answers)
+                self.assertIn('"reply"', answers)
 
     def test_a_miss_invalidates_only_the_comparison_it_happened_in(self):
         ledger, _ = self.run_frozen(["r1a", "r1b"], miss_in=True)       # the run's first read: r1a
@@ -212,8 +240,23 @@ class FrozenRunTest(HarnessTestCase):
         self.assertGreater(ledger["comparisons"]["r1a"]["snapshot_misses"], 0)
         self.assertEqual(ledger["comparisons"]["r1b"]["comparison_valid"], True)
 
+    def test_a_capture_that_missed_the_snapshot_refuses_before_any_call(self):
+        with self.assertRaises(SystemExit) as e:
+            self.run_frozen(["r1a", "r1b"], capture_misses={"candidate": ["/v1/user/<name>"]})
+        self.assertIn("app capture", str(e.exception))
+        self.assertEqual(FakeAnthropic.instances, [])
+
+    def test_aggregate_cap_is_enforced_before_dispatch(self):
+        with self.assertRaises(SystemExit) as e:
+            self.run_frozen(["r1a", "r1b"], cap_usd_total=9)
+        self.assertIn("aggregate cap", str(e.exception))
+        self.assertEqual(FakeAnthropic.instances, [])
+        with self.assertRaises(SystemExit):                               # the hard ceiling wins
+            self.run_frozen(["r1a", "r1b"], cap=3, cap_usd_total=50)
+        self.assertEqual(FakeAnthropic.instances, [])
+
     def test_several_comparisons_without_a_snapshot_are_refused(self):
-        self.write_approval(3, comparisons=["r1a", "r1b"])
+        self.write_approval(2.5, comparisons=["r1a", "r1b"])
         with self.assertRaises(SystemExit) as e:
             self.run_paid()
         self.assertIn("source_snapshot", str(e.exception))

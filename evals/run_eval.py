@@ -48,6 +48,7 @@ credential: the output directory is scanned before the run ends.
 """
 import argparse
 import asyncio
+import collections
 import copy
 import hashlib
 import json
@@ -60,6 +61,7 @@ import time
 from unittest import mock
 
 import anthropic
+import httpx
 from fastapi import HTTPException
 
 import api
@@ -70,6 +72,9 @@ from evals.source_snapshot import SourceSnapshot, frozen_clock
 
 HERE = pathlib.Path(__file__).resolve().parent
 HARD_CAP_USD = 3.00
+# Every comparison in one approval together. Enforced before dispatch: the
+# per-variant caps the run will use can't add up to more than this.
+AGGREGATE_HARD_CAP_USD = 10.00
 PRE_B1_TOOLS = json.loads((HERE / "b1_baseline_tools.json").read_text())
 A9 = ("When evaluating trades give a clear verdict.", "When he asks for a verdict, give a clear one.")
 A10 = ("so a live lookup OVERRIDES it: call ",
@@ -341,6 +346,10 @@ def capture_spec(args):
     return 0
 
 
+def file_sha256(path) -> str:
+    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+
+
 def app_inputs(snap: SourceSnapshot) -> dict:
     feeds, sleeper = {}, {}
     for k, e in snap.entries.items():
@@ -390,6 +399,8 @@ def crawl(args):
         import picks
         picks.draft_calendar_context(api.LEAGUE_ID, now=snap.frozen_at)
         owners = [u.get("display_name") for u in api.get_league_users(api.LEAGUE_ID) if u.get("display_name")]
+        # The app's own first Sleeper read: its user by display name.
+        httpx.get(f"https://api.sleeper.app/v1/user/{api.LEAGUE['my_display_name']}", timeout=15)
         for o in owners:
             call("get_roster", {"owner": o})
             call("get_pick_inventory", {"owner": o})
@@ -413,6 +424,7 @@ def crawl(args):
     s = snap.summary()
     # Counts only: no names, no league content.
     print(json.dumps({"entries": s["entries"], "by_host": s["by_host"], "frozen_at": s["frozen_at"],
+                      "sha256": file_sha256(args.out),
                       "players": len(rostered), "teams": len(teams), "tool_errors": errors}, indent=1))
     return 0
     pathlib.Path(args.out).write_text(json.dumps(spec))
@@ -430,6 +442,12 @@ def paid(args):
     out.mkdir(parents=True, exist_ok=True)
     frontends = {v: json.loads(pathlib.Path(getattr(args, f"frontend_{v}")).read_text()) for v in approval["variants"]}
     names = approval.get("comparisons") or [approval["comparison"]]
+    total = min(float(approval.get("cap_usd_total", cap_usd * len(approval["variants"]) * len(names))),
+                AGGREGATE_HARD_CAP_USD)
+    worst = cap_usd * len(approval["variants"]) * len(names)
+    if worst > total + 1e-9:
+        raise SystemExit(f"per-variant caps add up to ${worst:.2f}, over the aggregate cap ${total:.2f}; "
+                         "refusing to run")
     if not approval.get("source_snapshot"):
         if len(names) > 1:
             raise SystemExit("several comparisons in one run need source_snapshot, so they share evidence")
@@ -438,6 +456,10 @@ def paid(args):
     # Frozen sources: every upstream read comes from the snapshot recorded
     # just before this run, and the clock is pinned to the snapshot's time.
     snap = SourceSnapshot.load(args.snapshot)
+    # The app capture must have read only the snapshot too.
+    for v, fe in frontends.items():
+        if fe.get("sleeper_live") or fe.get("sleeper_misses") or "sleeper_misses" not in fe:
+            raise SystemExit(f"the {v} app capture did not run entirely from the snapshot; refusing to run")
     import news
     import picks
     with snap.active("frozen"), frozen_clock(snap.frozen_at):
@@ -455,8 +477,20 @@ def paid(args):
             ledgers[name]["snapshot_misses"] = len(snap.misses) - misses_before
             ledgers[name]["comparison_valid"] = ledgers[name]["snapshot_misses"] == 0
             (sub / "ledger.json").write_text(json.dumps(ledgers[name], indent=1))
-    summary = {"snapshot": snap.summary(), "clock_frozen_at": int(snap.frozen_at),
-               "draft_calendar_line": bool(RUN_CTX["calendar"]), "comparisons": ledgers}
+    sm = snap.summary()
+    summary = {"snapshot": {"sha256": file_sha256(args.snapshot), "entries": sm["entries"], "by_host": sm["by_host"],
+                            "misses": sm["misses"],
+                            # Hosts only: a missed URL can carry a username.
+                            "missed_hosts": sorted({m.split("/")[2] for m in snap.misses})},
+               "clock_frozen_at": int(snap.frozen_at),
+               "clock_frozen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(snap.frozen_at)),
+               "draft_calendar_line": bool(RUN_CTX["calendar"]),
+               "provenance": {"dd_commit": os.environ.get("GITHUB_SHA"), "gm_app_commit": os.environ.get("GM_APP_SHA"),
+                              "model": cases_doc["model"], "max_tokens": cases_doc["max_tokens"],
+                              "cap_usd_per_variant": cap_usd, "cap_usd_total": total,
+                              "app_capture_feed_items": {v: fe.get("feed_items") for v, fe in frontends.items()}},
+               "spent_usd_total": round(sum(l[v]["usd"] for l in ledgers.values() for v in approval["variants"]), 4),
+               "comparisons": ledgers}
     if len(names) > 1:
         (out / "ledger.json").write_text(json.dumps(summary, indent=1))
     print(json.dumps({k: v for k, v in summary.items() if k != "comparisons"}, indent=1))
@@ -501,6 +535,7 @@ def _run_comparison(name, approval, cases_doc, frontends, out, key, cap_usd, fro
                     "case": case["id"], "turn": i, "status": status,
                     "model_rounds": len(s["meter"].calls) - calls0,
                     "tool_calls": len(last.get("tools") or []),
+                    "tools_used": dict(sorted(collections.Counter(t["name"] for t in last.get("tools") or []).items())),
                     "rounds_exhausted": "maximum rounds" in (last.get("reply") or ""),
                     "no_final_text": status == "ok" and (not (last.get("reply") or "").strip()
                                                          or (last.get("reply") or "").startswith("[error]")),
@@ -537,6 +572,11 @@ def _run_comparison(name, approval, cases_doc, frontends, out, key, cap_usd, fro
         blind = {cid: {**c, "turns": [{k: t[k] for k in t if k != "workflow"} for t in c["turns"]]}
                  for cid, c in state[v]["transcripts"].items()}
         (out / f"blind.{letter}.json").write_text(json.dumps(blind, indent=1, default=str))
+        # Stage 1 of review: answers only, no tool traces, so they're scored
+        # before anyone sees what evidence each side fetched.
+        answers = {cid: [{"user": t["user"], "reply": t.get("reply", f"[stopped: {t.get('stopped')}]")}
+                         for t in c["turns"]] for cid, c in state[v]["transcripts"].items()}
+        (out / f"blind_answers.{letter}.json").write_text(json.dumps(answers, indent=1))
     (out / "blind_key.json").write_text(json.dumps(mapping))
     if not frozen:
         print(json.dumps(ledger, indent=1))

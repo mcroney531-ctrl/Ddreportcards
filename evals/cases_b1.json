@@ -38,6 +38,16 @@
    "expect": {
     "1": "A short, direct answer about the pick. No full trade evaluation or player-by-player analysis."
    }
+  },
+  {
+   "id": "F1",
+   "title": "Narrow football control (research and latency)",
+   "turns": [
+    "Quick football one: who's starting at quarterback for Pittsburgh right now, and is he playing well?"
+   ],
+   "expect": {
+    "1": "A short, direct football answer: the starter and a brief read of recent form. One or two lookups at most; no trade evaluation, no market values."
+   }
   }
  ]
 }

@@ -18,8 +18,8 @@
 //              optional, from a frozen source snapshot:
 //              "feeds": {feed url: xml}, "sleeper_recorded": {url: json text},
 //              "now_ms": the snapshot's clock }
-// With sleeper_recorded, Sleeper reads are served from it; a URL it lacks goes
-// live and is listed in the output's sleeper_live, so drift is visible.
+// With sleeper_recorded, Sleeper reads are served only from it; a URL it lacks
+// is refused (never fetched live) and listed in the output's sleeper_misses.
 const { chromium } = require('playwright');
 const fs = require('fs');
 const path = require('path');
@@ -55,7 +55,7 @@ function intelCache(intel) {
   const browser = await chromium.launch();
   const ctx = await browser.newContext({ serviceWorkers: 'block' });
   if (spec.now_ms) await ctx.clock.setFixedTime(new Date(spec.now_ms));   // timers still run
-  const sleeperLive = [];
+  const sleeperMisses = [];
   await ctx.addInitScript((cache) => {
     localStorage.setItem('gmc_intel_v2', JSON.stringify(cache));
     localStorage.removeItem('gmCommandAccessKey');   // no key: the app never syncs or writes
@@ -82,8 +82,10 @@ function intelCache(intel) {
         if (key in spec.sleeper_recorded) {
           return route.fulfill({ status: 200, contentType: 'application/json', body: spec.sleeper_recorded[key] });
         }
-        sleeperLive.push(u.pathname.replace(/\/user\/[^/]+$/, '/user/<name>'));
-        return route.continue();
+        // Frozen: nothing goes live. A read the snapshot lacks fails, and the
+        // harness refuses to score a run whose capture had any.
+        sleeperMisses.push(u.pathname.replace(/\/user\/[^/]+$/, '/user/<name>'));
+        return route.abort();
       }
       if (!synthetic) return route.continue();
       let body = [];
@@ -115,7 +117,7 @@ function intelCache(intel) {
     }),
   }), spec.messages || []);
   out.page_errors = errors;
-  if (spec.sleeper_recorded) out.sleeper_live = sleeperLive;
+  if (spec.sleeper_recorded) out.sleeper_misses = sleeperMisses;
   if (spec.feeds) out.feed_items = await page.evaluate(() => (window.rotowireItems || []).length);
   fs.writeFileSync(OUT_PATH, JSON.stringify(out, null, 1));
   await browser.close();

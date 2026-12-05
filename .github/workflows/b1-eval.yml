@@ -33,7 +33,8 @@ env:
   GM_REPO: mcroney531-ctrl/gm-command
   GM_PRE_PHASE_A_REF: f9ce0fd7f6e2c2ac403ea05490c168cf815214fc
   GM_PRODUCTION_REF: dbbe7019e63d7c9f07e5fcee6559c5b2485a2dee
-  GM_CANDIDATE_REF: claude/dynasty-umbrella-consolidation-4waag0
+  # The B1 app, pinned (head of claude/dynasty-umbrella-consolidation-4waag0).
+  GM_CANDIDATE_REF: be72dd14d077524f297221be5a701c10489008a6
   PLAYWRIGHT_VERSION: 1.48.2
 
 jobs:
@@ -126,6 +127,7 @@ jobs:
       - name: Run the approved evaluation
         env:
           EVAL_HELDOUT_CASES: ${{ secrets.EVAL_HELDOUT_CASES }}
+          GM_APP_SHA: ${{ env.GM_CANDIDATE_REF }}
         run: |
           python -m evals.run_eval paid --approval "${{ needs.checks.outputs.approval }}" --out _eval_out/paid \
             --frontend-baseline _eval_out/paid/frontend.baseline.json \
