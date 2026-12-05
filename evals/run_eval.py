@@ -236,6 +236,10 @@ def load_approval(path: str) -> dict:
     for c in a.get("comparisons") or [a["comparison"]]:
         if c not in COMPARISONS:
             raise SystemExit("approval names an unknown comparison")
+    if a.get("snapshot_from_run") and not a.get("source_snapshot"):
+        raise SystemExit("snapshot_from_run needs source_snapshot")
+    if a.get("snapshot_from_run") and a.get("snapshot_store"):
+        raise SystemExit("a reused snapshot is already stored; drop snapshot_store")
     consumed = json.loads((pathlib.Path(__file__).parent / "consumed_runs.json").read_text())["consumed"]
     if a["run_id"] in consumed:
         raise SystemExit(f"approval {a['run_id']!r} is already consumed; a new paid run needs a new approval")
@@ -277,6 +281,26 @@ def new_case_state(case, transcripts):
     out = {"case": case["id"], "turns": [], "history": history}
     transcripts[case["id"]] = out
     return out
+
+
+def evidence_returned(name: str, result) -> bool:
+    """Level 2 of exposure: did the call bring back usable evidence, not an
+    error or an empty shell? Profile: season rates or recent games; headlines:
+    at least one dated item about him or his team."""
+    if not isinstance(result, dict) or result.get("error"):
+        return False
+    if name == "get_player_profile":
+        return bool(result.get("season") or (result.get("recent") or {}).get("games"))
+    if name == "get_player_headlines":
+        c = result.get("counts") or {}
+        return result.get("available", True) is not False and (c.get("about_player", 0) + c.get("about_team", 0)) > 0
+    return True
+
+
+def intervention_levels(tools: list, log: list) -> dict:
+    calls = [t for t in log if t["name"] in tools]
+    ok = [t for t in calls if evidence_returned(t["name"], t.get("result"))]
+    return {"calls": len(calls), "returned_evidence": len(ok), "empty_or_error": len(calls) - len(ok)}
 
 
 def edited_prompt(module, opts) -> str:
@@ -392,10 +416,21 @@ def capture_spec(args):
     if approval.get("source_snapshot"):
         # The app reads the same frozen sources as the backend: recorded feeds,
         # recorded Sleeper responses, and the snapshot's clock.
+        verify_snapshot(approval, args.snapshot)
         snap = SourceSnapshot.load(args.snapshot)
         spec.update(app_inputs(snap))
     pathlib.Path(args.out).write_text(json.dumps(spec))
     return 0
+
+
+def verify_snapshot(approval: dict, path) -> None:
+    """A reused snapshot (decrypted from an earlier run's encrypted artifact)
+    must be byte-for-byte the one the approval names."""
+    want = approval.get("snapshot_sha256")
+    if approval.get("snapshot_from_run") and not want:
+        raise SystemExit("snapshot_from_run needs snapshot_sha256")
+    if want and file_sha256(path) != want:
+        raise SystemExit("snapshot does not match the approval's snapshot_sha256; refusing to run")
 
 
 def file_sha256(path) -> str:
@@ -558,6 +593,7 @@ def paid(args):
         return _run_comparison(names[0], approval, cases_doc, frontends, out, key, cap_usd, frozen=False)
     # Frozen sources: every upstream read comes from the snapshot recorded
     # just before this run, and the clock is pinned to the snapshot's time.
+    verify_snapshot(approval, args.snapshot)
     snap = SourceSnapshot.load(args.snapshot)
     # The app capture must have read only the snapshot too.
     for v, fe in frontends.items():
@@ -585,6 +621,8 @@ def paid(args):
                             "misses": sm["misses"],
                             # Hosts only: a missed URL can carry a username.
                             "missed_hosts": sorted({m.split("/")[2] for m in snap.misses})},
+               "snapshot_origin": ({"reused_from_run": approval["snapshot_from_run"]}
+                                   if approval.get("snapshot_from_run") else {"crawled_in_this_run": True}),
                "clock_frozen_at": int(snap.frozen_at),
                "clock_frozen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(snap.frozen_at)),
                "draft_calendar_line": bool(RUN_CTX["calendar"]),
@@ -646,6 +684,8 @@ def _run_comparison(name, approval, cases_doc, frontends, out, key, cap_usd, fro
                     "usd": round(s["meter"].usd - usd0, 4),
                     "intervention_exposed": bool(set(comparison.get("intervention_tools") or ())
                                                  & {t["name"] for t in last.get("tools") or []}),
+                    **({"intervention": intervention_levels(comparison["intervention_tools"], last.get("tools") or [])}
+                       if comparison.get("intervention_tools") else {}),
                     # Layer 2 trace: counts, phases and failure codes only.
                     **({"workflow": last["workflow"]} if last.get("workflow") else {})})
                 if status != "ok":
@@ -664,10 +704,16 @@ def _run_comparison(name, approval, cases_doc, frontends, out, key, cap_usd, fro
     if comparison.get("intervention_tools"):
         turns = state["candidate"]["turn_metrics"] if "candidate" in state else []
         exposed = sum(t["intervention_exposed"] for t in turns)
+        with_evidence = sum(1 for t in turns if (t.get("intervention") or {}).get("returned_evidence"))
         # A comparison whose candidate never used its intervention measures
         # noise, not the intervention: it is classed inconclusive.
+        # Three levels: called (1) and returned evidence (2) are counted here;
+        # whether it informed the answer (3) is judged in the grounding review.
         ledger["exposure"] = {"intervention_tools": comparison["intervention_tools"],
                               "candidate_turns_exposed": exposed, "candidate_turns": len(turns),
+                              "level_1_turns_called": exposed,
+                              "level_2_turns_with_evidence_returned": with_evidence,
+                              "level_3_incorporated": "assessed in the grounding review",
                               "classification": "inconclusive: intervention never used" if not exposed
                               else ("exposed in every turn" if exposed == len(turns) else "partially exposed")}
     ledger["tool_cache"] = {"entries": len(cache.entries), "live_misses": cache.misses}

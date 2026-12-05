@@ -157,6 +157,18 @@ class R2ComparisonTest(HarnessTestCase):
                          [t["name"] for t in api.CHAT_TOOLS + api.LAYER1_TOOLS])
 
 
+class EvidenceReturnedTest(unittest.TestCase):
+    def test_profile_and_headline_results(self):
+        er = run_eval.evidence_returned
+        self.assertTrue(er("get_player_profile", {"season": {"games_with_stats": 4}}))
+        self.assertTrue(er("get_player_profile", {"season": None, "recent": {"games": [{"status": "played"}]}}))
+        self.assertFalse(er("get_player_profile", {"season": None, "recent": {"games": []}}))
+        self.assertFalse(er("get_player_profile", {"error": "No player"}))
+        self.assertTrue(er("get_player_headlines", {"counts": {"about_player": 0, "about_team": 2}}))
+        self.assertFalse(er("get_player_headlines", {"counts": {"about_player": 0, "about_team": 0}}))
+        self.assertFalse(er("get_player_headlines", {"available": False, "reason": "news store not configured"}))
+
+
 class R1PrimeTest(HarnessTestCase):
     """R1a'/R1b': the same interventions plus candidate-only tool-selection guidance."""
 
@@ -190,6 +202,12 @@ class R1PrimeTest(HarnessTestCase):
         with mock.patch.object(FakeAnthropic, "__init__", init):
             ledger = self.run_paid()
         self.assertEqual(ledger["exposure"]["classification"], "exposed in every turn")
+        # Called, but the stubbed tool returned nothing usable: level 2 stays at zero.
+        self.assertEqual(ledger["exposure"]["level_1_turns_called"], 3)
+        self.assertEqual(ledger["exposure"]["level_2_turns_with_evidence_returned"], 0)
+        self.assertEqual(ledger["exposure"]["level_3_incorporated"], "assessed in the grounding review")
+        self.assertEqual(ledger["candidate"]["turns"][0]["intervention"],
+                         {"calls": 1, "returned_evidence": 0, "empty_or_error": 1})
         self.assertFalse(any(t["intervention_exposed"] for t in ledger["baseline"]["turns"]))
 
     def test_preflight_passes_for_the_prepared_comparisons(self):
@@ -335,9 +353,39 @@ class CrawlPrivacyTest(unittest.TestCase):
     def test_workflow_never_uploads_the_snapshot(self):
         wf = (pathlib.Path(run_eval.__file__).parent.parent / ".github" / "workflows" / "b1-eval.yml").read_text()
         self.assertIn("run_eval snapshot", wf)
-        self.assertNotIn("snapshot.json.gz }", wf)
         for block in wf.split("upload-artifact")[1:]:
-            self.assertNotIn("snapshot", block.split("\n")[1])
+            line = block.split("\n")[1]
+            if "snapshot" in line:                                      # only the ciphertext, kept briefly
+                self.assertIn("path: _eval_snap_enc/snapshot.json.gz.enc,", line)
+                self.assertIn("retention-days: 14", line)
+
+    def test_snapshot_is_encrypted_with_the_owners_key_from_the_environment(self):
+        wf = (pathlib.Path(run_eval.__file__).parent.parent / ".github" / "workflows" / "b1-eval.yml").read_text()
+        self.assertIn("EVAL_SNAPSHOT_KEY: ${{ secrets.EVAL_SNAPSHOT_KEY }}", wf)
+        self.assertEqual(wf.count("-pass env:EVAL_SNAPSHOT_KEY"), 2)     # never on the command line
+        self.assertIn("snapshot_store=save needs EVAL_SNAPSHOT_KEY", wf)  # refuses before the crawl and any spend
+        self.assertIn("actions: read", wf)
+        self.assertIn("rm -rf _eval_out _eval_snap _eval_snap_enc", wf)
+
+
+class SnapshotReuseTest(HarnessTestCase):
+    def test_reused_snapshot_must_match_the_approved_hash(self):
+        path = self.dir / "s.json.gz"
+        SourceSnapshot({}, frozen_at=AT).save(path)
+        good = run_eval.file_sha256(path)
+        run_eval.verify_snapshot({"snapshot_from_run": 1, "snapshot_sha256": good}, path)
+        with self.assertRaises(SystemExit):
+            run_eval.verify_snapshot({"snapshot_from_run": 1, "snapshot_sha256": "0" * 64}, path)
+        with self.assertRaises(SystemExit):
+            run_eval.verify_snapshot({"snapshot_from_run": 1}, path)
+
+    def test_reuse_approval_rules(self):
+        self.write_approval(2.5, comparison="r2", snapshot_from_run=5)
+        with self.assertRaises(SystemExit):
+            run_eval.load_approval(str(self.approval))                    # no source_snapshot
+        self.write_approval(2.5, comparison="r2", source_snapshot=True, snapshot_from_run=5, snapshot_store="save")
+        with self.assertRaises(SystemExit):
+            run_eval.load_approval(str(self.approval))
 
 
 if __name__ == "__main__":

@@ -15,7 +15,10 @@
 # any model call, one crawl records every upstream source the tools can read,
 # and the app capture and every scored comparison then read only that snapshot
 # at its clock. The snapshot holds league data: it stays on the runner, is
-# never printed or uploaded, and is deleted with the outputs.
+# never printed or uploaded in plaintext, and is deleted with the outputs.
+# With "snapshot_store": "save" it is also kept as ciphertext (AES-256, key in
+# the owner's EVAL_SNAPSHOT_KEY secret, 14-day retention) so later rungs can
+# reuse it with "snapshot_from_run" + "snapshot_sha256".
 name: b1-eval
 
 on:
@@ -90,6 +93,9 @@ jobs:
     if: needs.checks.outputs.approval != '' && github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read        # to fetch an earlier run's encrypted snapshot
     env:
       ANTHROPIC_EVAL_API_KEY: ${{ secrets.ANTHROPIC_EVAL_API_KEY }}
     steps:
@@ -109,14 +115,46 @@ jobs:
           npx playwright install --with-deps chromium
       - name: Preflight (no model calls; prompt edits, tool definitions, intervention wiring)
         run: python -m evals.run_eval preflight --approval "${{ needs.checks.outputs.approval }}" --out _eval_out/preflight.json
+      - name: Snapshot mode from the approval
+        id: snapmode
+        run: |
+          a="${{ needs.checks.outputs.approval }}"
+          echo "frozen=$(jq -r '.source_snapshot == true' "$a")" >> "$GITHUB_OUTPUT"
+          echo "from_run=$(jq -r '.snapshot_from_run // ""' "$a")" >> "$GITHUB_OUTPUT"
+          echo "store=$(jq -r '.snapshot_store // ""' "$a")" >> "$GITHUB_OUTPUT"
+      # Reuse: the earlier rung's ciphertext, decrypted with the owner's key.
+      - name: Fetch the encrypted snapshot from the earlier run
+        if: steps.snapmode.outputs.from_run != ''
+        uses: actions/download-artifact@v4
+        with: { name: source-snapshot-enc, path: _eval_snap_enc, run-id: "${{ steps.snapmode.outputs.from_run }}", github-token: "${{ github.token }}" }
       - name: Freeze sources (no model calls; counts only in the log)
+        env:
+          EVAL_SNAPSHOT_KEY: ${{ secrets.EVAL_SNAPSHOT_KEY }}
         run: |
           mkdir -p _eval_snap
-          if jq -e '.source_snapshot == true' "${{ needs.checks.outputs.approval }}" >/dev/null; then
+          if [ -n "${{ steps.snapmode.outputs.from_run }}" ]; then
+            [ -n "$EVAL_SNAPSHOT_KEY" ] || { echo "reusing a snapshot needs EVAL_SNAPSHOT_KEY"; exit 1; }
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:EVAL_SNAPSHOT_KEY \
+              -in _eval_snap_enc/snapshot.json.gz.enc -out _eval_snap/snapshot.json.gz
+            echo "reused snapshot sha256: $(sha256sum _eval_snap/snapshot.json.gz | cut -d' ' -f1)"
+          elif [ "${{ steps.snapmode.outputs.frozen }}" = "true" ]; then
+            if [ "${{ steps.snapmode.outputs.store }}" = "save" ] && [ -z "$EVAL_SNAPSHOT_KEY" ]; then
+              echo "snapshot_store=save needs EVAL_SNAPSHOT_KEY"; exit 1
+            fi
             python -m evals.run_eval snapshot --out _eval_snap/snapshot.json.gz
+            if [ "${{ steps.snapmode.outputs.store }}" = "save" ]; then
+              mkdir -p _eval_snap_enc
+              openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:EVAL_SNAPSHOT_KEY \
+                -in _eval_snap/snapshot.json.gz -out _eval_snap_enc/snapshot.json.gz.enc
+            fi
           else
             echo "approval does not freeze sources"
           fi
+      # Ciphertext only, short retention, for the later rungs of the ladder.
+      - name: Keep the encrypted snapshot for later rungs
+        if: steps.snapmode.outputs.store == 'save' && steps.snapmode.outputs.from_run == ''
+        uses: actions/upload-artifact@v4
+        with: { name: source-snapshot-enc, path: _eval_snap_enc/snapshot.json.gz.enc, retention-days: 14, if-no-files-found: error }
       - name: Capture the app's prompt text (synthetic intel; frozen sources when approved)
         env:
           EVAL_HELDOUT_CASES: ${{ secrets.EVAL_HELDOUT_CASES }}
@@ -138,7 +176,7 @@ jobs:
         if: always()
         run: |
           if [ -d _eval_out/paid ]; then bash evals/seal_results.sh _eval_out/paid _eval_upload; fi
-          rm -rf _eval_out _eval_snap
+          rm -rf _eval_out _eval_snap _eval_snap_enc
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: eval-results-sealed, path: _eval_upload, retention-days: 7, if-no-files-found: ignore }

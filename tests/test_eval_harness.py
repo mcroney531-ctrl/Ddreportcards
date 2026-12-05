@@ -470,7 +470,10 @@ class B1WorkflowTest(unittest.TestCase):
         self.assertNotIn("pull_request", self.WF)
 
     def test_only_sealed_results_and_smoke_status_are_uploaded(self):
-        self.assertEqual(self.WF.count("actions/upload-artifact"), 2)
+        # Sealed results, smoke status, and the source snapshot as ciphertext only.
+        self.assertEqual(self.WF.count("actions/upload-artifact"), 3)
+        self.assertIn("{ name: source-snapshot-enc, path: _eval_snap_enc/snapshot.json.gz.enc, retention-days: 14,",
+                      self.WF)
         self.assertIn("{ name: eval-results-sealed, path: _eval_upload,", self.WF)
         self.assertIn("{ name: smoke, path: _eval_out/smoke,", self.WF)
         self.assertIn("rm -rf _eval_out", self.WF)
