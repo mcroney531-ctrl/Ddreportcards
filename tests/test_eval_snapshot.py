@@ -157,6 +157,69 @@ class R2ComparisonTest(HarnessTestCase):
                          [t["name"] for t in api.CHAT_TOOLS + api.LAYER1_TOOLS])
 
 
+class R1PrimeTest(HarnessTestCase):
+    """R1a'/R1b': the same interventions plus candidate-only tool-selection guidance."""
+
+    def test_candidate_gets_the_edited_prompt_and_baseline_the_original(self):
+        self.write_approval(3, comparison="r1a2")
+        ledger = self.run_paid()
+        base, cand = FakeAnthropic.instances
+        self.assertNotIn("get_player_profile", base.creates[0]["system"])
+        self.assertIn("start with get_player_profile, your primary football research tool", cand.creates[0]["system"])
+        self.assertEqual(cand.creates[0]["tools"], api.CHAT_TOOLS + [api.PLAYER_PROFILE_TOOL])
+        # The fake model only ever calls get_player_value: the intervention was never used.
+        self.assertEqual(ledger["exposure"]["candidate_turns_exposed"], 0)
+        self.assertEqual(ledger["exposure"]["classification"], "inconclusive: intervention never used")
+        self.assertFalse(ledger["candidate"]["turns"][0]["intervention_exposed"])
+
+    def test_exposure_is_counted_when_the_candidate_calls_its_tool(self):
+        self.write_approval(3, comparison="r1b2")
+        real = FakeAnthropic.__init__
+
+        def init(fake, *a, **kw):
+            real(fake, *a, **kw)
+            create = fake.messages.create
+
+            def create2(**kw2):
+                m = create(**kw2)
+                names = [t["name"] for t in kw2["tools"]]
+                if "get_player_headlines" in names and m.content[0].type == "tool_use":
+                    m.content[0].name, m.content[0].input = "get_player_headlines", {"sleeper_id": "1"}
+                return m
+            fake.messages.create = create2
+        with mock.patch.object(FakeAnthropic, "__init__", init):
+            ledger = self.run_paid()
+        self.assertEqual(ledger["exposure"]["classification"], "exposed in every turn")
+        self.assertFalse(any(t["intervention_exposed"] for t in ledger["baseline"]["turns"]))
+
+    def test_preflight_passes_for_the_prepared_comparisons(self):
+        self.write_approval(2.5, comparisons=["r1a2", "r1b2"], source_snapshot=True)
+        with mock.patch("builtins.print"):
+            self.assertEqual(run_eval.preflight(mock.Mock(approval=str(self.approval))), 0)
+
+    def test_preflight_and_run_refuse_an_edit_that_does_not_apply(self):
+        self.write_approval(2.5, comparisons=["r1b2"], source_snapshot=True)
+        with mock.patch.object(run_eval, "R1B_PROMPT_EDITS", (("no such sentence", "x"),)), \
+             mock.patch("builtins.print"):
+            with self.assertRaises(SystemExit):
+                run_eval.preflight(mock.Mock(approval=str(self.approval)))
+            self.write_approval(3, comparison="r1b2")
+            with self.assertRaises(SystemExit):
+                self.run_paid()
+
+    def test_preflight_flags_a_comparison_whose_prompt_never_names_the_tool(self):
+        self.write_approval(2.5, comparisons=["r1a"], source_snapshot=True)
+        with mock.patch("builtins.print") as out:
+            run_eval.preflight(mock.Mock(approval=str(self.approval)))
+        printed = json.loads(out.call_args[0][0])
+        self.assertIsNone(printed["r1a"]["checks"]["candidate_prompt_names_intervention"])
+        self.assertEqual(printed["r1a"]["checks"]["prompt_edits_applied"], 0)
+
+    def test_workflow_runs_the_preflight_before_freezing_sources(self):
+        wf = (pathlib.Path(run_eval.__file__).parent.parent / ".github" / "workflows" / "b1-eval.yml").read_text()
+        self.assertLess(wf.index("run_eval preflight"), wf.index("run_eval snapshot"))
+
+
 class FrozenRunTest(HarnessTestCase):
     def run_frozen(self, comparisons, entries=None, miss_in=None, capture_misses=None, **approval):
         capture_misses = capture_misses or {}

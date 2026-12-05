@@ -92,11 +92,20 @@ COMPARISONS = {
     # R1a: evidence shaping alone (the profile, with its headlines switched off).
     "r1a": {"baseline": (chat_prompt, None),
             "candidate": (chat_prompt, api.CHAT_TOOLS + [api.PLAYER_PROFILE_TOOL], {"profile_headlines": False}),
-            "app_edits": (), "app": "candidate"},
+            "app_edits": (), "app": "candidate", "intervention_tools": ["get_player_profile"]},
     # R1b: on-demand news access alone.
     "r1b": {"baseline": (chat_prompt, None),
             "candidate": (chat_prompt, api.CHAT_TOOLS + [api.PLAYER_HEADLINES_TOOL]),
-            "app_edits": (), "app": "candidate"},
+            "app_edits": (), "app": "candidate", "intervention_tools": ["get_player_headlines"]},
+    # R1a'/R1b': the same interventions with tool-selection guidance.
+    "r1a2": {"baseline": (chat_prompt, None),
+             "candidate": (chat_prompt, api.CHAT_TOOLS + [api.PLAYER_PROFILE_TOOL],
+                           {"profile_headlines": False, "prompt_edits": "R1A_PROMPT_EDITS"}),
+             "app_edits": (), "app": "candidate", "intervention_tools": ["get_player_profile"]},
+    "r1b2": {"baseline": (chat_prompt, None),
+             "candidate": (chat_prompt, api.CHAT_TOOLS + [api.PLAYER_HEADLINES_TOOL],
+                           {"prompt_edits": "R1B_PROMPT_EDITS"}),
+             "app_edits": (), "app": "candidate", "intervention_tools": ["get_player_headlines"]},
     # R2: the Layer 2 workflow alone (begin_evaluation, football-only research,
     # validated assessment, judgment), with today's tools.
     "r2": {"baseline": (chat_prompt, None),
@@ -107,6 +116,37 @@ COMPARISONS = {
            "candidate": (chat_prompt, api.CHAT_TOOLS + api.LAYER1_TOOLS, {"loop": "reasoning"}),
            "app_edits": (), "app": "candidate"},
 }
+# R1' (after r1-1, where neither candidate called its new tool): the same
+# interventions plus the smallest prompt change that tells the model to use
+# them. Candidate-only, evidence-selection sentences only; each edit must
+# apply exactly once (checked by the preflight and again at run time).
+R1A_PROMPT_EDITS = (
+    ("for those players that means how they have played (get_player_stats), not only their value.",
+     "for those players that means how they have played, not only their value: start with "
+     "get_player_profile, your primary football research tool (role, usage, recent games and rates in one "
+     "call), and use get_player_stats when you need more per-game detail than the profile gives."),
+    ("For how he has actually PLAYED, that is a different tool: get_player_stats.",
+     "For how he has actually PLAYED, that is a different tool: get_player_profile first, and "
+     "get_player_stats for more per-game detail."),
+    ("receiver room, pull get_player_stats for that player and for the teammates competing for the ",
+     "receiver room, pull get_player_profile for that player (its position group shows the teammates' "
+     "usage), and get_player_stats for per-game detail on the teammates competing for the "),
+    ("Call get_player_stats for the players an evaluation turns on, when he describes how a player has "
+     "looked or played, and when current role or workload is part of the argument.",
+     "Call get_player_profile for the players an evaluation turns on, when he describes how a player has "
+     "looked or played, and when current role or workload is part of the argument; get_player_stats is "
+     "there for deeper per-game detail."),
+)
+R1B_PROMPT_EDITS = (
+    ("3. Call get_player_news for any player whose current depth chart position, injury, or team "
+     "membership is central to the answer.",
+     "3. Call get_player_news for any player whose current depth chart position, injury, or team "
+     "membership is central to the answer. When recent developments could change the evaluation (an "
+     "injury or return, a role or depth change, a shift in performance, or something at the organization "
+     "such as the quarterback, coaching or transactions), call get_player_headlines for dated reporting "
+     "on him and his team. It isn't needed for every question."),
+)
+
 # The app's own feed URLs (index.html NEWS_FEEDS), recorded so the app capture
 # can be served the same headlines production would have shown.
 APP_FEEDS = [
@@ -239,6 +279,18 @@ def new_case_state(case, transcripts):
     return out
 
 
+def edited_prompt(module, opts) -> str:
+    """The variant's prompt text, with its approved edits (if any) applied.
+    Every edit must match exactly once, or the run stops before any call."""
+    text = module.CHAT_SYSTEM_PROMPT
+    edits = opts.get("prompt_edits")
+    for old, new in (globals()[edits] if isinstance(edits, str) else edits or ()):
+        if text.count(old) != 1:
+            raise SystemExit(f"prompt edit does not apply exactly once: {old[:60]!r}")
+        text = text.replace(old, new)
+    return text
+
+
 def run_turn(variant, text, cases_doc, frontend, cache, client, out, spec=None):
     """One user turn for one variant. Returns ("ok", None), ("budget", detail)
     or ("api_error", classification). spec = (prompt module, tool definitions)."""
@@ -252,7 +304,7 @@ def run_turn(variant, text, cases_doc, frontend, cache, client, out, spec=None):
     outbound = copy.deepcopy(history)
     if ctx.get("news"):
         outbound[-1] = {"role": "user", "content": ctx["news"] + "\n\n" + text}
-    with mock.patch.object(chat_prompt, "CHAT_SYSTEM_PROMPT", module.CHAT_SYSTEM_PROMPT), \
+    with mock.patch.object(chat_prompt, "CHAT_SYSTEM_PROMPT", edited_prompt(module, opts)), \
          mock.patch.object(chat_prompt, "_conversation_stance", module._conversation_stance):
         system = chat_prompt.build_chat_system(app_system, outbound,
                                                RUN_CTX["today"] or time.strftime("%Y-%m-%d", time.gmtime()),
@@ -348,6 +400,57 @@ def capture_spec(args):
 
 def file_sha256(path) -> str:
     return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+
+
+def preflight(args):
+    """Free check before a paid run: for each approved comparison, the exact
+    prompt edits apply once each, the candidate's prompt names its
+    intervention tools, both sides' tool definitions are as intended, and
+    nothing else differs. Prints hashes and counts only."""
+    approval = load_approval(args.approval)
+    report = {}
+    for name in approval.get("comparisons") or [approval["comparison"]]:
+        comp = COMPARISONS[name]
+        sides = {}
+        for v in ("baseline", "candidate"):
+            module, tools, *rest = comp[v]
+            opts = rest[0] if rest else {}
+            text = edited_prompt(module, opts)
+            names = [t["name"] for t in (tools if tools is not None else api.CHAT_TOOLS)]
+            sides[v] = {"prompt": text, "tools": names, "opts": opts}
+        want = comp.get("intervention_tools") or []
+        base, cand = sides["baseline"], sides["candidate"]
+        edits = cand["opts"].get("prompt_edits")
+        edits = globals()[edits] if isinstance(edits, str) else edits or ()
+        checks = {
+            "intervention_tools_offered_to_candidate": all(t in cand["tools"] for t in want),
+            "intervention_tools_withheld_from_baseline": not any(t in base["tools"] for t in want),
+            "other_tools_identical": [t for t in cand["tools"] if t not in want] == base["tools"],
+            "prompt_edits_applied": len(edits),
+            # Reverting the edits restores the baseline text exactly: nothing else differs.
+            "only_the_edits_differ": _revert(cand["prompt"], edits) == base["prompt"],
+            "candidate_prompt_names_intervention": (all(t in cand["prompt"] for t in want) if edits else None),
+            "baseline_prompt_names_intervention": any(t in base["prompt"] for t in want),
+        }
+        report[name] = {"checks": checks,
+                        "prompt_sha256": {v: hashlib.sha256(s["prompt"].encode()).hexdigest()[:16]
+                                          for v, s in sides.items()}}
+        failed = (not checks["intervention_tools_offered_to_candidate"]
+                  or not checks["intervention_tools_withheld_from_baseline"]
+                  or not checks["other_tools_identical"] or not checks["only_the_edits_differ"]
+                  or checks["baseline_prompt_names_intervention"]
+                  or checks["candidate_prompt_names_intervention"] is False)
+        report[name]["ok"] = not failed
+    print(json.dumps(report, indent=1))
+    if not all(r["ok"] for r in report.values()):
+        raise SystemExit("preflight failed")
+    return 0
+
+
+def _revert(text, edits):
+    for old, new in reversed(edits):
+        text = text.replace(new, old)
+    return text
 
 
 def app_inputs(snap: SourceSnapshot) -> dict:
@@ -541,6 +644,8 @@ def _run_comparison(name, approval, cases_doc, frontends, out, key, cap_usd, fro
                                                          or (last.get("reply") or "").startswith("[error]")),
                     "seconds": round(time.time() - t0, 1),
                     "usd": round(s["meter"].usd - usd0, 4),
+                    "intervention_exposed": bool(set(comparison.get("intervention_tools") or ())
+                                                 & {t["name"] for t in last.get("tools") or []}),
                     # Layer 2 trace: counts, phases and failure codes only.
                     **({"workflow": last["workflow"]} if last.get("workflow") else {})})
                 if status != "ok":
@@ -556,6 +661,15 @@ def _run_comparison(name, approval, cases_doc, frontends, out, key, cap_usd, fro
                   "output_tokens": sum(c["output_tokens"] for c in s["meter"].calls),
                   "stopped_at_case": s["stopped"], "turns": s["turn_metrics"]} for v, s in state.items()}
     ledger["comparison"] = name
+    if comparison.get("intervention_tools"):
+        turns = state["candidate"]["turn_metrics"] if "candidate" in state else []
+        exposed = sum(t["intervention_exposed"] for t in turns)
+        # A comparison whose candidate never used its intervention measures
+        # noise, not the intervention: it is classed inconclusive.
+        ledger["exposure"] = {"intervention_tools": comparison["intervention_tools"],
+                              "candidate_turns_exposed": exposed, "candidate_turns": len(turns),
+                              "classification": "inconclusive: intervention never used" if not exposed
+                              else ("exposed in every turn" if exposed == len(turns) else "partially exposed")}
     ledger["tool_cache"] = {"entries": len(cache.entries), "live_misses": cache.misses}
     ledger["evidence"] = {"drift_audit": drift, "frontend_parity": parity}
     ledger["run_stopped"] = run_stop
@@ -682,7 +796,7 @@ def scan_for_credentials(out_dir: pathlib.Path) -> None:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["smoke", "paid", "spec", "snapshot"])
+    ap.add_argument("mode", choices=["smoke", "paid", "spec", "snapshot", "preflight"])
     ap.add_argument("--snapshot", help="frozen source snapshot (written by the snapshot mode)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--approval")
@@ -692,7 +806,8 @@ def main():
     args = ap.parse_args()
     try:
         rc = (smoke(args) if args.mode == "smoke" else capture_spec(args) if args.mode == "spec"
-              else crawl(args) if args.mode == "snapshot" else (paid(args) or 0))
+              else crawl(args) if args.mode == "snapshot" else preflight(args) if args.mode == "preflight"
+              else (paid(args) or 0))
     except SystemExit:
         raise
     except Exception as exc:  # noqa: BLE001

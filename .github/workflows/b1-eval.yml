@@ -107,6 +107,8 @@ jobs:
           bash scripts/render_build.sh
           npm install --no-save "playwright@${PLAYWRIGHT_VERSION}"
           npx playwright install --with-deps chromium
+      - name: Preflight (no model calls; prompt edits, tool definitions, intervention wiring)
+        run: python -m evals.run_eval preflight --approval "${{ needs.checks.outputs.approval }}" --out _eval_out/preflight.json
       - name: Freeze sources (no model calls; counts only in the log)
         run: |
           mkdir -p _eval_snap
