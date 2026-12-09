@@ -106,6 +106,14 @@ COMPARISONS = {
              "candidate": (chat_prompt, api.CHAT_TOOLS + [api.PLAYER_HEADLINES_TOOL],
                            {"prompt_edits": "R1B_PROMPT_EDITS"}),
              "app_edits": (), "app": "candidate", "intervention_tools": ["get_player_headlines"]},
+    # R3': Layer 2 on top of the R1a' foundation. Both sides: B1 prompt with
+    # the R1a' selection edits, today's tools plus the profile (headlines
+    # off). The candidate adds the reasoning workflow; nothing else differs.
+    "r3p": {"baseline": (chat_prompt, api.CHAT_TOOLS + [api.PLAYER_PROFILE_TOOL],
+                         {"profile_headlines": False, "prompt_edits": "R1A_PROMPT_EDITS"}),
+            "candidate": (chat_prompt, api.CHAT_TOOLS + [api.PLAYER_PROFILE_TOOL],
+                          {"profile_headlines": False, "prompt_edits": "R1A_PROMPT_EDITS", "loop": "reasoning"}),
+            "app_edits": (), "app": "candidate", "intervention_loop": True},
     # R2: the Layer 2 workflow alone (begin_evaluation, football-only research,
     # validated assessment, judgment), with today's tools.
     "r2": {"baseline": (chat_prompt, None),
@@ -238,8 +246,12 @@ def load_approval(path: str) -> dict:
             raise SystemExit("approval names an unknown comparison")
     if a.get("snapshot_from_run") and not a.get("source_snapshot"):
         raise SystemExit("snapshot_from_run needs source_snapshot")
-    if a.get("snapshot_from_run") and a.get("snapshot_store"):
-        raise SystemExit("a reused snapshot is already stored; drop snapshot_store")
+    if a.get("snapshot_store") not in (None, "save", "refresh"):
+        raise SystemExit("snapshot_store must be save or refresh")
+    if a.get("snapshot_from_run") and a.get("snapshot_store") == "save":
+        raise SystemExit("a reused snapshot is already stored; use snapshot_store=refresh to extend it")
+    if a.get("snapshot_store") == "refresh" and not a.get("snapshot_from_run"):
+        raise SystemExit("snapshot_store=refresh re-keeps an earlier run's ciphertext; it needs snapshot_from_run")
     consumed = json.loads((pathlib.Path(__file__).parent / "consumed_runs.json").read_text())["consumed"]
     if a["run_id"] in consumed:
         raise SystemExit(f"approval {a['run_id']!r} is already consumed; a new paid run needs a new approval")
@@ -281,6 +293,11 @@ def new_case_state(case, transcripts):
     out = {"case": case["id"], "turns": [], "history": history}
     transcripts[case["id"]] = out
     return out
+
+
+def unavailable_source_mentions(text: str) -> int:
+    import reasoning
+    return sum(1 for line in re.split(r"(?<=[.!?])\s+", text or "") if reasoning.cites_unavailable_source(line))
 
 
 def evidence_returned(name: str, result) -> bool:
@@ -437,11 +454,18 @@ def file_sha256(path) -> str:
     return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
 
 
+def _edits(opts):
+    e = opts.get("prompt_edits")
+    return tuple(globals()[e] if isinstance(e, str) else e or ())
+
+
 def preflight(args):
-    """Free check before a paid run: for each approved comparison, the exact
-    prompt edits apply once each, the candidate's prompt names its
-    intervention tools, both sides' tool definitions are as intended, and
-    nothing else differs. Prints hashes and counts only."""
+    """Free check before a paid run, per approved comparison: every prompt
+    edit applies exactly once; reverting each side's edits gives the same
+    original prompt (nothing else differs); the tool lists differ only by the
+    intervention tools; a tool intervention is named in the candidate's prompt
+    and not the baseline's; a workflow intervention is on for the candidate
+    only. Prints hashes and booleans only."""
     approval = load_approval(args.approval)
     report = {}
     for name in approval.get("comparisons") or [approval["comparison"]]:
@@ -450,32 +474,31 @@ def preflight(args):
         for v in ("baseline", "candidate"):
             module, tools, *rest = comp[v]
             opts = rest[0] if rest else {}
-            text = edited_prompt(module, opts)
-            names = [t["name"] for t in (tools if tools is not None else api.CHAT_TOOLS)]
-            sides[v] = {"prompt": text, "tools": names, "opts": opts}
+            sides[v] = {"prompt": edited_prompt(module, opts), "edits": _edits(opts), "opts": opts,
+                        "tools": [t["name"] for t in (tools if tools is not None else api.CHAT_TOOLS)]}
         want = comp.get("intervention_tools") or []
         base, cand = sides["baseline"], sides["candidate"]
-        edits = cand["opts"].get("prompt_edits")
-        edits = globals()[edits] if isinstance(edits, str) else edits or ()
         checks = {
+            "prompt_edits_applied": {v: len(x["edits"]) for v, x in sides.items()},
+            "only_the_edits_differ": _revert(cand["prompt"], cand["edits"]) == _revert(base["prompt"], base["edits"]),
+            "prompts_identical": cand["prompt"] == base["prompt"],
             "intervention_tools_offered_to_candidate": all(t in cand["tools"] for t in want),
             "intervention_tools_withheld_from_baseline": not any(t in base["tools"] for t in want),
             "other_tools_identical": [t for t in cand["tools"] if t not in want] == base["tools"],
-            "prompt_edits_applied": len(edits),
-            # Reverting the edits restores the baseline text exactly: nothing else differs.
-            "only_the_edits_differ": _revert(cand["prompt"], edits) == base["prompt"],
-            "candidate_prompt_names_intervention": (all(t in cand["prompt"] for t in want) if edits else None),
-            "baseline_prompt_names_intervention": any(t in base["prompt"] for t in want),
+            "workflow": {v: x["opts"].get("loop", "production") for v, x in sides.items()},
         }
-        report[name] = {"checks": checks,
-                        "prompt_sha256": {v: hashlib.sha256(s["prompt"].encode()).hexdigest()[:16]
-                                          for v, s in sides.items()}}
-        failed = (not checks["intervention_tools_offered_to_candidate"]
-                  or not checks["intervention_tools_withheld_from_baseline"]
-                  or not checks["other_tools_identical"] or not checks["only_the_edits_differ"]
-                  or checks["baseline_prompt_names_intervention"]
-                  or checks["candidate_prompt_names_intervention"] is False)
-        report[name]["ok"] = not failed
+        bad = (not checks["only_the_edits_differ"] or not checks["intervention_tools_offered_to_candidate"]
+               or not checks["intervention_tools_withheld_from_baseline"] or not checks["other_tools_identical"])
+        if want:
+            checks["candidate_prompt_names_intervention"] = all(t in cand["prompt"] for t in want) if cand["edits"] else None
+            checks["baseline_prompt_names_intervention"] = any(t in base["prompt"] for t in want)
+            bad = bad or checks["baseline_prompt_names_intervention"] or checks["candidate_prompt_names_intervention"] is False
+        if comp.get("intervention_loop"):
+            bad = bad or checks["workflow"] != {"baseline": "production", "candidate": "reasoning"} \
+                or not checks["prompts_identical"]
+        report[name] = {"checks": checks, "ok": not bad,
+                        "prompt_sha256": {v: hashlib.sha256(x["prompt"].encode()).hexdigest()[:16]
+                                          for v, x in sides.items()}}
     print(json.dumps(report, indent=1))
     if not all(r["ok"] for r in report.values()):
         raise SystemExit("preflight failed")
@@ -521,6 +544,15 @@ def crawl(args):
             errors[name] = errors.get(name, 0) + 1
         return r
 
+    # The news store's history (dedicated database, read-only token in CI),
+    # read before anything else: it isn't a GET, so it's captured explicitly.
+    live_store = news.store()
+    if live_store is not None:
+        try:
+            hist = live_store.recent(snap.frozen_at - news.RETENTION_DAYS * 86400)
+            snap.extras["news_store"] = {"items": hist, "captured_at": snap.frozen_at}
+        except Exception as exc:  # noqa: BLE001
+            errors["news store"] = type(exc).__name__
     with snap.active("record"):
         mem = news.MemoryNewsStore()
         news.collect(mem)
@@ -563,6 +595,7 @@ def crawl(args):
     # Counts only: no names, no league content.
     print(json.dumps({"entries": s["entries"], "by_host": s["by_host"], "frozen_at": s["frozen_at"],
                       "sha256": file_sha256(args.out),
+                      "news_store_items": len((snap.extras.get("news_store") or {}).get("items") or []),
                       "players": len(rostered), "teams": len(teams), "tool_errors": errors}, indent=1))
     return 0
     pathlib.Path(args.out).write_text(json.dumps(spec))
@@ -572,7 +605,7 @@ def crawl(args):
 def paid(args):
     approval = load_approval(args.approval)
     key = os.environ.get("ANTHROPIC_EVAL_API_KEY", "")
-    if not key:
+    if not key and not approval.get("dry_run"):
         raise SystemExit("ANTHROPIC_EVAL_API_KEY is not set; refusing to run.")
     cap_usd = min(float(approval["cap_usd_per_variant"]), HARD_CAP_USD)
     cases_doc = load_cases(approval, args.cases)
@@ -599,11 +632,28 @@ def paid(args):
     for v, fe in frontends.items():
         if fe.get("sleeper_live") or fe.get("sleeper_misses") or "sleeper_misses" not in fe:
             raise SystemExit(f"the {v} app capture did not run entirely from the snapshot; refusing to run")
+    if approval.get("dry_run"):
+        # Everything a paid run checks, then stop before any model client exists.
+        for name in names:
+            COMPARISONS[name]
+        dry = {"dry_run": True, "model_calls": 0, "snapshot": {"sha256": file_sha256(args.snapshot),
+                                                               "entries": len(snap.entries)},
+               "snapshot_origin": ({"reused_from_run": approval["snapshot_from_run"]}
+                                   if approval.get("snapshot_from_run") else {"crawled_in_this_run": True}),
+               "clock_frozen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(snap.frozen_at)),
+               "comparisons": names, "cases": [c["id"] for c in cases_doc["cases"]],
+               "app_captures_frozen": True}
+        (out / "ledger.json").write_text(json.dumps(dry, indent=1))
+        print(json.dumps(dry, indent=1))
+        return 0
     import news
     import picks
     with snap.active("frozen"), frozen_clock(snap.frozen_at):
         mem = news.MemoryNewsStore()
         news.collect(mem)
+        stored = (snap.extras.get("news_store") or {}).get("items") or []
+        if stored:
+            mem.add(stored, snap.frozen_at)              # the accumulated history, as of the crawl
         news._set_store_for_tests(mem)
         RUN_CTX.update(today=time.strftime("%Y-%m-%d", time.gmtime(snap.frozen_at)),
                        calendar=picks.draft_calendar_context(api.LEAGUE_ID, now=snap.frozen_at))
@@ -626,6 +676,9 @@ def paid(args):
                "clock_frozen_at": int(snap.frozen_at),
                "clock_frozen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(snap.frozen_at)),
                "draft_calendar_line": bool(RUN_CTX["calendar"]),
+               "news_store": {"captured_items": len(stored), "items_in_run": len(mem.items),
+                              "coverage_starts": (time.strftime("%Y-%m-%d", time.gmtime(min(i["ts"] for i in mem.items.values())))
+                                                  if mem.items else None)},
                "provenance": {"dd_commit": os.environ.get("GITHUB_SHA"), "gm_app_commit": os.environ.get("GM_APP_SHA"),
                               "model": cases_doc["model"], "max_tokens": cases_doc["max_tokens"],
                               "cap_usd_per_variant": cap_usd, "cap_usd_total": total,
@@ -682,8 +735,12 @@ def _run_comparison(name, approval, cases_doc, frontends, out, key, cap_usd, fro
                                                          or (last.get("reply") or "").startswith("[error]")),
                     "seconds": round(time.time() - t0, 1),
                     "usd": round(s["meter"].usd - usd0, 4),
-                    "intervention_exposed": bool(set(comparison.get("intervention_tools") or ())
-                                                 & {t["name"] for t in last.get("tools") or []}),
+                    "intervention_exposed": (bool((last.get("workflow") or {}).get("workflow") == "evaluation")
+                                             if comparison.get("intervention_loop") else
+                                             bool(set(comparison.get("intervention_tools") or ())
+                                                  & {t["name"] for t in last.get("tools") or []})),
+                    # Both arms: film/tape/snaps used as evidence in the reply (no tool provides them).
+                    "unavailable_source_mentions": unavailable_source_mentions(last.get("reply") or ""),
                     **({"intervention": intervention_levels(comparison["intervention_tools"], last.get("tools") or [])}
                        if comparison.get("intervention_tools") else {}),
                     # Layer 2 trace: counts, phases and failure codes only.
@@ -701,7 +758,19 @@ def _run_comparison(name, approval, cases_doc, frontends, out, key, cap_usd, fro
                   "output_tokens": sum(c["output_tokens"] for c in s["meter"].calls),
                   "stopped_at_case": s["stopped"], "turns": s["turn_metrics"]} for v, s in state.items()}
     ledger["comparison"] = name
-    if comparison.get("intervention_tools"):
+    if comparison.get("intervention_loop"):
+        turns = state["candidate"]["turn_metrics"] if "candidate" in state else []
+        wf = [t.get("workflow") or {} for t in turns]
+        entered = sum(w.get("workflow") == "evaluation" for w in wf)
+        submitted = sum(w.get("assessment_valid") is not None for w in wf)
+        ledger["exposure"] = {"intervention": "reasoning workflow",
+                              "level_1_turns_entered": entered, "candidate_turns": len(turns),
+                              "level_2_turns_with_assessment": submitted,
+                              "level_2_assessments_valid": sum(w.get("assessment_valid") is True for w in wf),
+                              "level_3_incorporated": "assessed in the grounding review",
+                              "classification": "inconclusive: workflow never entered" if not entered
+                              else ("entered in every turn" if entered == len(turns) else "entered in some turns")}
+    elif comparison.get("intervention_tools"):
         turns = state["candidate"]["turn_metrics"] if "candidate" in state else []
         exposed = sum(t["intervention_exposed"] for t in turns)
         with_evidence = sum(1 for t in turns if (t.get("intervention") or {}).get("returned_evidence"))

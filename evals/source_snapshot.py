@@ -61,8 +61,11 @@ class _Resp:
 
 
 class SourceSnapshot:
-    def __init__(self, entries: dict | None = None, frozen_at: float | None = None):
+    def __init__(self, entries: dict | None = None, frozen_at: float | None = None, extras: dict | None = None):
         self.entries = entries or {}
+        # Sources that aren't plain GETs, captured at crawl time (the news
+        # store's accumulated history, read through its REST client).
+        self.extras = extras or {}
         self.frozen_at = frozen_at if frozen_at is not None else time.time()
         self.misses: list[str] = []
         self.mode = None
@@ -103,13 +106,13 @@ class SourceSnapshot:
     # persistence -------------------------------------------------------------
     def save(self, path) -> None:
         with gzip.open(path, "wt", encoding="utf-8") as f:
-            json.dump({"frozen_at": self.frozen_at, "entries": self.entries}, f)
+            json.dump({"frozen_at": self.frozen_at, "entries": self.entries, "extras": self.extras}, f)
 
     @classmethod
     def load(cls, path) -> "SourceSnapshot":
         with gzip.open(path, "rt", encoding="utf-8") as f:
             d = json.load(f)
-        return cls(d["entries"], d["frozen_at"])
+        return cls(d["entries"], d["frozen_at"], d.get("extras"))
 
     def summary(self) -> dict:
         hosts = {}

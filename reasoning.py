@@ -88,24 +88,32 @@ ROSTER_FOOTBALL_TOOL = {
 RESEARCH_ALIASES = {"find_player": "get_player_value", "get_roster_football": "get_roster"}
 
 TRAJECTORIES = ["improving", "declining", "stable", "mixed", "unclear"]
+OPERATIONS = ["ratio", "percent", "difference", "sum", "mean"]
+_REF = {"type": "object", "properties": {"call": {"type": "string"}, "path": {"type": "string"}},
+        "required": ["call", "path"]}
 SUBMIT_ASSESSMENT_TOOL = {
     "name": "submit_assessment",
     "description": (
-        "Submit your football assessment of every player in the evaluation, from this turn's research, before "
-        "any market data. Call it alone.\n"
-        "- weight 'deciding': a player whose football outlook could decide the evaluation. Needs evidence_refs, "
-        "outlook and trajectory. At least one player must be deciding. Any one of them can turn out to be "
-        "decisive; none wins by default.\n"
-        "- weight 'secondary': needs why_secondary AND at least one evidence_ref showing why he matters less. "
-        "'Not important' alone isn't accepted.\n"
+        "Submit your football assessment for this decision, from this turn's research, before any market data. "
+        "Call it alone. It isn't shown to the user; your reply should still make the football case in words.\n"
+        "What it's for: deciding what actually moves each player's outlook for THIS decision. Typical drivers "
+        "are a change in health or role (an injury, a return, a promotion, a new competitor), career stage and "
+        "trajectory against current production (a rookie earning volume is evidence of development, not just a "
+        "smaller number), flashes versus sustained performance, the on-field trend versus the market's trend, "
+        "and how much a few recent games should count against the larger sample. These are examples, not a "
+        "checklist: name only the drivers that matter here, with the evidence for each.\n"
+        "- weight 'deciding': a player whose outlook could decide this. Needs outlook, trajectory, at least one "
+        "outlook_driver and evidence_refs. At least one player must be deciding; none wins by default.\n"
+        "- weight 'secondary': needs why_secondary and at least one evidence_ref showing why he matters less.\n"
         "- evidence_refs point at this turn's tool results: {call: the tool_use id, path: a JSON path in that "
-        "result, e.g. 'season.yards_per_attempt', 'recent.games[3].line.passingYards', 'about_player[0]'}.\n"
-        "- Numbers you put in outlook must be values found in the evidence you cite (as shown, or rounded). "
-        "Don't compute new figures there.\n"
-        "- No market language (values, ranks, FantasyCalc) in any football field. 'unknown' is a valid answer "
-        "for the optional fields.\n"
-        "The assessment is checked for structure and factual consistency only; it isn't shown to the user. "
-        "Your final reply should still make the football case in words."),
+        "result}, e.g. 'season.yards_per_attempt', 'recent.games[5].line', 'role.position_group[0]'.\n"
+        "- Derived figures are welcome. Put each in calculations with its operands as evidence_refs (or a "
+        "stated constant) and the result; they are checked by recomputing. Numbers in prose aren't policed.\n"
+        "- partner: your read of the other manager, with evidence_refs to the roster or standings it rests on, "
+        "or 'none'.\n"
+        "- limits: what you couldn't establish (for example, there is no film or snap data; box scores aren't "
+        "tape). Don't cite film, tape or snap counts as evidence.\n"
+        "Checked for structure and consistency only; whether the football judgment is sound is not checked."),
     "input_schema": {
         "type": "object",
         "properties": {
@@ -116,23 +124,38 @@ SUBMIT_ASSESSMENT_TOOL = {
                     "sleeper_id": {"type": "string"},
                     "side": {"type": "string", "enum": ["user_gives", "user_gets", "other"]},
                     "weight": {"type": "string", "enum": ["deciding", "secondary"]},
-                    "evidence_refs": {"type": "array", "items": {
-                        "type": "object", "properties": {"call": {"type": "string"}, "path": {"type": "string"}},
-                        "required": ["call", "path"]}},
+                    "evidence_refs": {"type": "array", "items": _REF},
                     "outlook": {"type": "string"},
                     "trajectory": {"type": "string", "enum": TRAJECTORIES},
+                    "outlook_drivers": {"type": "array", "items": {
+                        "type": "object",
+                        "properties": {"driver": {"type": "string"},
+                                       "direction": {"type": "string", "enum": ["raises", "lowers", "unclear"]},
+                                       "evidence_refs": {"type": "array", "items": _REF}},
+                        "required": ["driver", "direction", "evidence_refs"]}},
                     "why_secondary": {"type": "string"},
-                    "sustainability": {"type": "string"},
                     "risks": {"type": "string"},
-                    "catalysts": {"type": "string"},
                     "confidence": {"type": "string", "enum": ["low", "medium", "high", "unknown"]},
                 },
                 "required": ["name", "weight", "evidence_refs"],
             }},
-            "rosters_after": {"type": "array", "items": {
-                "type": "object", "properties": {"team": {"type": "string"}, "summary": {"type": "string"}},
-                "required": ["team", "summary"]}},
-            "partner": {"type": "string", "description": "A labelled inference about the other manager, or 'none'."},
+            "calculations": {"type": "array", "items": {
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string"},
+                    "operation": {"type": "string", "enum": OPERATIONS},
+                    "operands": {"type": "array", "items": {
+                        "type": "object",
+                        "properties": {"call": {"type": "string"}, "path": {"type": "string"},
+                                       "constant": {"type": "number"}, "why": {"type": "string"}}}},
+                    "result": {"type": "number"},
+                },
+                "required": ["label", "operation", "operands", "result"]}},
+            "partner": {"anyOf": [{"type": "string"}, {
+                "type": "object", "properties": {"read": {"type": "string"},
+                                                 "evidence_refs": {"type": "array", "items": _REF}},
+                "required": ["read"]}]},
+            "limits": {"type": "array", "items": {"type": "string"}},
         },
         "required": ["players"],
     },
@@ -140,9 +163,9 @@ SUBMIT_ASSESSMENT_TOOL = {
 
 JUDGMENT_NOTE = (
     "Assessment recorded. Judgment phase: market tools are available now (values, evaluate_trade, picks, "
-    "rosters with values). Give your verdict from the football assessment first, then the market reference, "
-    "both rosters after the move, the competitive window, the partner read and any counter. You have at most "
-    "{n} more call(s); the last one must be your reply to him.")
+    "rosters with values). Build the verdict on the drivers you identified, then the market reference, both "
+    "rosters after the move, the competitive window, the partner read and any counter, and say what the "
+    "evidence couldn't establish. You have at most {n} more call(s); the last one must be your reply to him.")
 FAILED_NOTE = (
     "The assessment did not pass validation: {items}. Where a failed item matters to the verdict, say what "
     "you could not establish and how much it limits the conclusion. Do not present the assessment as verified.")
@@ -198,7 +221,7 @@ def _numeric_leaves(x, out=None):
     return out
 
 
-_NUM = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)(%?)")
+_NUM = re.compile(r"(?<![\w.])(?<!week )(?<!Week )(?<!wk )(?<!Wk )(\d+(?:\.\d+)?)(%?)")
 
 
 def numbers_to_check(text: str) -> list[tuple[float, int, bool]]:
@@ -260,32 +283,136 @@ def validate_assessment(a: dict, results: dict, user_roster_ids: set | None = No
                 fail("secondary_without_evidence", i, f"{who}: a secondary player must cite evidence for why")
         else:
             fail("bad_weight", i, f"{who}: weight must be deciding or secondary")
-        cited = []
         for ref in refs:
-            call, path = (ref or {}).get("call"), (ref or {}).get("path", "")
-            if call not in results:
-                fail("unknown_call", i, f"{who}: evidence call {call!r} isn't a tool result from this turn")
-                continue
-            try:
-                cited.append(resolve_path(results[call], path))
-            except KeyError:
-                fail("bad_path", i, f"{who}: path {path!r} isn't in the result of {call}")
-        leaves = _numeric_leaves(cited)
-        for field in ("outlook", "why_secondary"):
-            for v, dec, pct in numbers_to_check(p.get(field) or ""):
-                if not _matches(v, dec, pct, leaves):
-                    shown = (f"{v:.{dec}f}" if dec else str(int(v))) + ("%" if pct else "")
-                    fail("number_not_in_evidence", i, f"{who}: {shown} in {field} isn't in the cited evidence")
-        for field in ("outlook", "why_secondary", "sustainability", "risks", "catalysts"):
-            if MARKET_WORDS.search(p.get(field) or ""):
-                fail("market_in_football_field", i, f"{who}: {field} uses market language")
+            _check_ref(ref, results, fail, i, who)
+        if p.get("weight") == "deciding":
+            drivers = p.get("outlook_drivers") or []
+            if not drivers:
+                fail("missing_outlook_driver", i, f"{who}: name at least one driver of his outlook, with evidence")
+            for d in drivers:
+                if not (d.get("driver") or "").strip() or d.get("direction") not in ("raises", "lowers", "unclear"):
+                    fail("malformed_driver", i, f"{who}: each driver needs driver text and a direction")
+                if not d.get("evidence_refs"):
+                    fail("driver_without_evidence", i, f"{who}: driver {d.get('driver', '')[:40]!r} cites no evidence")
+                for ref in d.get("evidence_refs") or []:
+                    _check_ref(ref, results, fail, i, who)
+        texts = [p.get(f) or "" for f in ("outlook", "why_secondary", "risks")] + \
+            [d.get("driver") or "" for d in p.get("outlook_drivers") or []]
+        if any(MARKET_WORDS.search(t) for t in texts):
+            fail("market_in_football_field", i, f"{who}: a football field uses market language")
+        if any(cites_unavailable_source(t) for t in texts):
+            fail("unavailable_source_cited", i, f"{who}: cites film, tape or snaps, which no tool provides")
         sid, side = p.get("sleeper_id"), p.get("side")
         if user_roster_ids and sid and side in ("user_gives", "user_gets"):
             mine = str(sid) in user_roster_ids
             if (side == "user_gives") != mine:
                 fail("direction_mismatch", i,
                      f"{who}: side {side!r} but he is {'on' if mine else 'not on'} the user's roster")
+    for k, c in enumerate(a.get("calculations") or []):
+        _check_calculation(c, k, results, fail)
+    partner = a.get("partner")
+    if isinstance(partner, dict) and (partner.get("read") or "").strip().lower() not in ("", "none"):
+        if not partner.get("evidence_refs"):
+            fail("partner_without_evidence", None, "the partner read cites no roster or standings evidence")
+        for ref in partner.get("evidence_refs") or []:
+            _check_ref(ref, results, fail, None, "partner")
     return fails
+
+
+_NEGATED = re.compile(r"\b(no|without|not|n't|lack\w*|unavailable|can't|cannot)\W+(?:\w+\W+){0,4}?"
+                      r"(film|tape|snaps?)\b", re.I)
+_SOURCE = re.compile(r"\b(film|tape|all-22|snap counts?|snap share|snaps)\b", re.I)
+
+
+def cites_unavailable_source(text: str) -> bool:
+    """Film, tape or snaps used as evidence. Saying they're unavailable is fine."""
+    return bool(_SOURCE.search(_NEGATED.sub("", text or "")))
+
+
+def _check_ref(ref, results, fail, i, who):
+    call, path = (ref or {}).get("call"), (ref or {}).get("path", "")
+    if call not in results:
+        fail("unknown_call", i, f"{who}: evidence call {call!r} isn't a tool result from this turn")
+        return None
+    try:
+        return resolve_path(results[call], path)
+    except KeyError:
+        fail("bad_path", i, f"{who}: path {path!r} isn't in the result of {call}")
+        return None
+
+
+def _decimals(x: float) -> int:
+    t = repr(float(x))
+    return 0 if t.endswith(".0") else len(t.split(".")[1]) if "." in t else 0
+
+
+def compute(operation: str, values: list[float]):
+    if operation == "sum":
+        return sum(values)
+    if operation == "mean":
+        return sum(values) / len(values) if values else None
+    if len(values) != 2:
+        return None
+    a, b = values
+    if operation == "difference":
+        return a - b
+    if b == 0:
+        return None
+    return a / b * (100 if operation == "percent" else 1)
+
+
+def _check_calculation(c, k, results, fail):
+    label = (c or {}).get("label") or f"calculation {k}"
+    op = (c or {}).get("operation")
+    if op not in OPERATIONS:
+        fail("bad_calculation", None, f"{label}: operation must be one of {OPERATIONS}")
+        return
+    values = []
+    for o in c.get("operands") or []:
+        if "constant" in o:
+            if not isinstance(o["constant"], (int, float)) or not (o.get("why") or "").strip():
+                fail("bad_operand", None, f"{label}: a constant operand needs a number and a why")
+                return
+            values.append(float(o["constant"]))
+            continue
+        v = _check_ref(o, results, fail, None, label)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            if v is not None:
+                fail("operand_not_numeric", None, f"{label}: {o.get('path')!r} isn't a number")
+            return
+        values.append(float(v))
+    got = compute(op, values)
+    if got is None:
+        fail("bad_calculation", None, f"{label}: {op} can't be computed from {len(values)} operand(s)")
+        return
+    result = c.get("result")
+    if not isinstance(result, (int, float)):
+        fail("bad_calculation", None, f"{label}: result must be a number")
+        return
+    tol = max(0.5 * 10 ** -_decimals(result), abs(got) * 0.005) + 1e-9
+    if abs(got - float(result)) > tol:
+        fail("calculation_mismatch", None, f"{label}: {op} of the operands is {got:.4g}, not {result}")
+
+
+def untraced_numbers(a: dict, results: dict) -> int:
+    """Instrumentation only (never a failure): figures in prose that match
+    neither the cited evidence nor a calculation's result."""
+    count = 0
+    calc = [float(c["result"]) for c in a.get("calculations") or [] if isinstance(c.get("result"), (int, float))]
+    for p in a.get("players") or []:
+        if not isinstance(p, dict):
+            continue
+        cited = []
+        for ref in p.get("evidence_refs") or []:
+            try:
+                cited.append(resolve_path(results[ref.get("call")], ref.get("path", "")))
+            except Exception:  # noqa: BLE001
+                pass
+        leaves = _numeric_leaves(cited) + calc
+        for v, dec, pct in numbers_to_check(p.get("outlook") or ""):
+            if not _matches(v, dec, pct, leaves):
+                count += 1
+    return count
 
 
 def looks_like_evaluation(text: str, names: list[str]) -> bool:
@@ -487,6 +614,11 @@ async def run_reasoning_loop(*, model: str, max_tokens: int, system: str, messag
             fails = validate_assessment(a, results, user_roster_ids)
             players = [p for p in (a.get("players") or []) if isinstance(p, dict)]
             trace["players"] = len(players)
+            trace["outlook_drivers"] = sum(len(p.get("outlook_drivers") or []) for p in players)
+            trace["calculations"] = len(a.get("calculations") or [])
+            trace["untraced_numbers"] = untraced_numbers(a, results)
+            trace["limits_stated"] = bool(a.get("limits"))
+            trace["partner_evidenced"] = bool(isinstance(a.get("partner"), dict) and a["partner"].get("evidence_refs"))
             trace["secondary_share"] = (round(sum(p.get("weight") == "secondary" for p in players) / len(players), 2)
                                         if players else None)
             if not repaired:

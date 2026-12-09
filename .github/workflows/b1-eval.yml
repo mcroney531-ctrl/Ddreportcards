@@ -130,6 +130,9 @@ jobs:
       - name: Freeze sources (no model calls; counts only in the log)
         env:
           EVAL_SNAPSHOT_KEY: ${{ secrets.EVAL_SNAPSHOT_KEY }}
+          # The news database's history, read with its read-only token (absent: skipped).
+          NEWS_UPSTASH_REST_URL: ${{ secrets.NEWS_UPSTASH_REST_URL }}
+          NEWS_UPSTASH_REST_TOKEN: ${{ secrets.NEWS_UPSTASH_READ_TOKEN }}
         run: |
           mkdir -p _eval_snap
           if [ -n "${{ steps.snapmode.outputs.from_run }}" ]; then
@@ -153,6 +156,11 @@ jobs:
       # Ciphertext only, short retention, for the later rungs of the ladder.
       - name: Keep the encrypted snapshot for later rungs
         if: steps.snapmode.outputs.store == 'save' && steps.snapmode.outputs.from_run == ''
+        uses: actions/upload-artifact@v4
+        with: { name: source-snapshot-enc, path: _eval_snap_enc/snapshot.json.gz.enc, retention-days: 14, if-no-files-found: error }
+      # Refresh: the same ciphertext, re-kept under this run for another 14 days.
+      - name: Re-keep the earlier run's encrypted snapshot
+        if: steps.snapmode.outputs.store == 'refresh' && steps.snapmode.outputs.from_run != ''
         uses: actions/upload-artifact@v4
         with: { name: source-snapshot-enc, path: _eval_snap_enc/snapshot.json.gz.enc, retention-days: 14, if-no-files-found: error }
       - name: Capture the app's prompt text (synthetic intel; frozen sources when approved)

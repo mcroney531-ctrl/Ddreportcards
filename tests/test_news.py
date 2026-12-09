@@ -132,7 +132,8 @@ class StoreAndCollectTest(unittest.TestCase):
                 raise ConnectionError("down")
             return good
         out = news.collect(s, feeds=[("Bad", "https://bad"), ("CBS", "https://good")], fetch=fetch, now=NOW)
-        self.assertEqual(out["Bad"], {"ok": False, "items": None, "new": None, "error": "ConnectionError"})
+        self.assertEqual({k: out["Bad"][k] for k in ("ok", "items", "new", "error", "consecutive_failures")},
+                         {"ok": False, "items": None, "new": None, "error": "ConnectionError", "consecutive_failures": 1})
         self.assertTrue(out["CBS"]["ok"])
         self.assertEqual(len(s.items), 1)
         self.assertFalse(s.get_health()["Bad"]["ok"])
@@ -160,7 +161,7 @@ class StoreAndCollectTest(unittest.TestCase):
 
     def test_collect_skips_without_a_store(self):
         news._set_store_for_tests(None)
-        with mock.patch.dict(os.environ, {"GM_UPSTASH_REST_URL": "", "GM_UPSTASH_REST_TOKEN": ""}):
+        with mock.patch.dict(os.environ, {"NEWS_UPSTASH_REST_URL": "", "NEWS_UPSTASH_REST_TOKEN": ""}):
             self.assertEqual(news.collect(), {"skipped": "store not configured"})
 
     def test_collector_is_opt_in(self):
@@ -196,6 +197,126 @@ class StoreAndCollectTest(unittest.TestCase):
             news._set_store_for_tests(None)
 
 
+class CollectorSafeguardsTest(unittest.TestCase):
+    """Dedicated database, new-only writes, a command budget, no overlap,
+    and fetch health kept apart from publication freshness and gaps."""
+
+    def setUp(self):
+        from tests import _local_redis
+        if not _local_redis.REDIS_BIN:
+            self.skipTest("redis-server not installed")
+        self.redis = _local_redis.LocalRedis()
+        self.calls = []
+
+        def counted(*args):
+            self.calls.append(args[0])
+            return self.redis(*args)
+        self.s = news.RedisNewsStore(counted)
+
+    def tearDown(self):
+        self.redis.close()
+
+    def feed(self, *titles, age_hours=1):
+        def fetch(url):
+            return rss(*[(t, "", time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime(NOW - age_hours * 3600)))
+                         for t in titles])
+        return fetch
+
+    def test_a_repeat_run_writes_only_new_items(self):
+        news.collect(self.s, feeds=[("CBS", "https://c")], fetch=self.feed(*[f"Item {i}" for i in range(40)]), now=NOW)
+        self.calls.clear()
+        news.collect(self.s, feeds=[("CBS", "https://c")], fetch=self.feed(*[f"Item {i}" for i in range(41)]),
+                     now=NOW + 1800)
+        self.assertEqual(self.calls.count("SET"), 2)                        # the lock and the one new item
+        self.assertEqual(self.calls.count("ZADD"), 1)
+        self.assertLess(len(self.calls), 15)
+
+    def test_command_budget_stops_writes_and_reports_it(self):
+        out = news.collect(self.s, feeds=[("CBS", "https://c")], fetch=self.feed(*[f"I{i}" for i in range(50)]),
+                           now=NOW, max_commands=20)
+        self.assertEqual(out["CBS"]["store_error"], "command budget exhausted")
+        self.assertTrue(out["CBS"]["ok"])                                    # the fetch itself was fine
+        self.assertLessEqual(self.calls.count("SET"), 20)
+
+    def test_runs_never_overlap_across_processes(self):
+        self.redis("SET", f"{news.PREFIX}lock", "someone-else", "EX", 60)
+        out = news.collect(self.s, feeds=[("CBS", "https://c")], fetch=self.feed("A"), now=NOW)
+        self.assertEqual(out, {"skipped": "another collection holds the store lock"})
+        self.redis("DEL", f"{news.PREFIX}lock")
+        self.assertIn("CBS", news.collect(self.s, feeds=[("CBS", "https://c")], fetch=self.feed("A"), now=NOW))
+        self.assertIsNone(self.redis("GET", f"{news.PREFIX}lock"))           # released after the run
+
+    def test_fetch_failures_freshness_and_gaps_are_separate(self):
+        quiet = self.feed("Old story", age_hours=60)                         # reads fine, nothing new for 60h
+        def broken(url):
+            raise ConnectionError("down")
+        feeds = [("CBS", "https://c"), ("PFT", "https://p")]
+        fetch = lambda u: quiet(u) if "c" in u.split("//")[1] else broken(u)
+        for k in range(3):
+            out = news.collect(self.s, feeds=feeds, fetch=fetch, now=NOW + k * 1800)
+        self.assertTrue(out["CBS"]["ok"])
+        self.assertTrue(out["CBS"]["publication_stale"])
+        self.assertFalse(out["CBS"]["persistent_failure"])
+        self.assertEqual(out["PFT"]["consecutive_failures"], 3)
+        self.assertTrue(out["PFT"]["persistent_failure"])
+        self.assertFalse(out[news.RUN_KEY]["gap_detected"])
+        late = news.collect(self.s, feeds=feeds, fetch=fetch, now=NOW + 3 * 3600 + 2 * 1800)
+        self.assertTrue(late[news.RUN_KEY]["gap_detected"])
+        self.assertEqual(len(self.s.get_health()[news.RUN_KEY]["recent_gaps"]), 1)
+
+
+class DedicatedDatabaseTest(unittest.TestCase):
+    def test_news_never_falls_back_to_the_production_database(self):
+        news._set_store_for_tests(None)
+        try:
+            with mock.patch.dict(os.environ, {"GM_UPSTASH_REST_URL": "https://prod", "GM_UPSTASH_REST_TOKEN": "t",
+                                              "NEWS_UPSTASH_REST_URL": "", "NEWS_UPSTASH_REST_TOKEN": ""}):
+                self.assertIsNone(news.store())
+        finally:
+            news._set_store_for_tests(None)
+
+
+class ScheduledJobTest(unittest.TestCase):
+    ROOT = __import__("pathlib").Path(__file__).parent.parent
+
+    def test_workflow_is_gated_isolated_and_non_overlapping(self):
+        wf = (self.ROOT / ".github" / "workflows" / "news-collector.yml").read_text()
+        self.assertIn("if: vars.NEWS_COLLECTOR_ENABLED == 'true'", wf)
+        self.assertIn("group: news-collector", wf)
+        self.assertIn("cancel-in-progress: false", wf)
+        self.assertIn("secrets.NEWS_UPSTASH_REST_URL", wf)
+        for forbidden in ("ANTHROPIC", "GM_UPSTASH", "GM_CHAT_SECRET", "upload-artifact"):
+            self.assertNotIn(forbidden, wf)
+        self.assertIn('pip install "httpx==0.28.1"', wf)                    # no model SDK installed
+
+    def test_script_makes_no_model_calls(self):
+        src = (self.ROOT / "scripts" / "collect_news.py").read_text()
+        imports = [l for l in src.splitlines() if l.startswith(("import ", "from "))]
+        self.assertEqual(sorted(imports), ["from __future__ import annotations", "import json", "import news  # noqa: E402",
+                                           "import os", "import sys"])
+        for forbidden in ("anthropic", "run_chat_loop"):
+            self.assertNotIn(forbidden, src)
+        self.assertNotIn("anthropic", (self.ROOT / "news.py").read_text())
+
+    def test_script_exit_codes(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("collect_news", self.ROOT / "scripts" / "collect_news.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        env = {"NEWS_UPSTASH_REST_URL": "https://x", "NEWS_UPSTASH_REST_TOKEN": "t"}
+        with mock.patch.dict(os.environ, {"NEWS_UPSTASH_REST_URL": ""}), mock.patch("builtins.print"):
+            self.assertEqual(mod.main(), 2)
+        ok = {"CBS": {"ok": True, "persistent_failure": False}, news.RUN_KEY: {"gap_detected": True}}
+        bad = {"CBS": {"ok": False, "persistent_failure": True}, news.RUN_KEY: {}}
+        with mock.patch.dict(os.environ, env), mock.patch("builtins.print"):
+            with mock.patch.object(news, "collect", return_value=ok):
+                self.assertEqual(mod.main(), 0)                              # a gap is a warning
+            with mock.patch.object(news, "collect", return_value=bad):
+                self.assertEqual(mod.main(), 1)                              # persistent failure fails the job
+            with mock.patch.object(news, "collect", return_value={"skipped": "store unavailable (ConnectError)"}):
+                self.assertEqual(mod.main(), 1)
+
+
 class RedisStoreTest(unittest.TestCase):
     def setUp(self):
         from tests import _local_redis
@@ -208,7 +329,7 @@ class RedisStoreTest(unittest.TestCase):
         self.redis.close()
 
     def test_add_is_idempotent_prunes_and_reads_back(self):
-        self.assertEqual(self.s.add([item("A"), item("Old", ts=NOW - 22 * 86400)], NOW), 2)
+        self.assertEqual(self.s.add([item("A"), item("Old", ts=NOW - 22 * 86400)], NOW), 1)   # too old: skipped
         self.assertEqual(self.s.add([item("A")], NOW), 0)
         self.assertEqual([i["title"] for i in self.s.recent(NOW - 21 * 86400)], ["A"])
         self.s.set_health("ESPN", {"ok": True})

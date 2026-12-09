@@ -231,11 +231,100 @@ class R1PrimeTest(HarnessTestCase):
             run_eval.preflight(mock.Mock(approval=str(self.approval)))
         printed = json.loads(out.call_args[0][0])
         self.assertIsNone(printed["r1a"]["checks"]["candidate_prompt_names_intervention"])
-        self.assertEqual(printed["r1a"]["checks"]["prompt_edits_applied"], 0)
+        self.assertEqual(printed["r1a"]["checks"]["prompt_edits_applied"], {"baseline": 0, "candidate": 0})
 
     def test_workflow_runs_the_preflight_before_freezing_sources(self):
         wf = (pathlib.Path(run_eval.__file__).parent.parent / ".github" / "workflows" / "b1-eval.yml").read_text()
         self.assertLess(wf.index("run_eval preflight"), wf.index("run_eval snapshot"))
+
+
+class R3PrimeTest(HarnessTestCase):
+    """R3': Layer 2 on the R1a' foundation; the workflow is the only difference."""
+
+    def run_r3(self):
+        self.write_approval(3, comparison="r3p")
+        with mock.patch.object(api, "_user_roster_ids", return_value=set()), \
+             mock.patch.object(api, "get_all_players", return_value={}):
+            return self.run_paid()
+
+    def test_both_sides_share_the_profile_foundation_and_only_the_candidate_runs_layer2(self):
+        ledger = self.run_r3()
+        base, cand = FakeAnthropic.instances
+        self.assertEqual(base.creates[0]["system"], cand.creates[0]["system"])
+        self.assertIn("start with get_player_profile", base.creates[0]["system"])
+        self.assertEqual(base.creates[0]["tools"], api.CHAT_TOOLS + [api.PLAYER_PROFILE_TOOL])
+        self.assertEqual([t["name"] for t in cand.creates[0]["tools"]],
+                         [t["name"] for t in api.CHAT_TOOLS + [api.PLAYER_PROFILE_TOOL]] + ["begin_evaluation"])
+        e = ledger["exposure"]
+        self.assertEqual((e["intervention"], e["level_1_turns_entered"]), ("reasoning workflow", 0))
+        self.assertEqual(e["classification"], "inconclusive: workflow never entered")   # the fake never enters
+        self.assertIn("unavailable_source_mentions", ledger["baseline"]["turns"][0])
+
+    def test_preflight_passes_for_r3p_and_the_r1a_replicate(self):
+        self.write_approval(2.5, comparisons=["r3p", "r1a2"], source_snapshot=True)
+        with mock.patch("builtins.print") as out:
+            self.assertEqual(run_eval.preflight(mock.Mock(approval=str(self.approval))), 0)
+        r3 = json.loads(out.call_args[0][0])["r3p"]["checks"]
+        self.assertTrue(r3["prompts_identical"])
+        self.assertEqual(r3["prompt_edits_applied"], {"baseline": 4, "candidate": 4})
+        self.assertEqual(r3["workflow"], {"baseline": "production", "candidate": "reasoning"})
+
+    def test_unavailable_source_mentions_count_claims_not_disclaimers(self):
+        self.assertEqual(run_eval.unavailable_source_mentions(
+            "The tape says he's struggling. Without snap data I can't say more. He played 40 snaps."), 2)
+
+
+class DryRunAndRefreshTest(HarnessTestCase):
+    def test_dry_run_checks_everything_and_makes_no_model_call(self):
+        snap = SourceSnapshot({}, frozen_at=AT)
+        path = self.dir / "s.json.gz"
+        snap.save(path)
+        sha = run_eval.file_sha256(path)
+        self.write_approval(2.5, comparisons=["r3p", "r1a2"], source_snapshot=True, cap_usd_total=10,
+                            snapshot_from_run=123, snapshot_sha256=sha, dry_run=True)
+        fronts = {}
+        for v in ("baseline", "candidate"):
+            fe = json.loads((SNAP / v / "frontend_capture.json").read_text()) | {"sleeper_misses": []}
+            fronts[v] = self.dir / f"fe.{v}.json"
+            fronts[v].write_text(json.dumps(fe))
+        (self.dir / "cases.json").write_text(json.dumps({"model": "m", "max_tokens": 1, "cases": [{"id": "C1", "turns": ["x"]}]}))
+        args = mock.Mock(approval=str(self.approval), cases=str(self.dir / "cases.json"), out=str(self.dir / "out"),
+                         snapshot=str(path), frontend_baseline=str(fronts["baseline"]), frontend_candidate=str(fronts["candidate"]))
+        with mock.patch.dict(os.environ, {"ANTHROPIC_EVAL_API_KEY": "", "GITHUB_RUN_ATTEMPT": "1"}), \
+             mock.patch.object(run_eval.anthropic, "Anthropic", FakeAnthropic), mock.patch("builtins.print"):
+            run_eval.paid(args)
+        self.assertEqual(FakeAnthropic.instances, [])
+        ledger = json.loads((self.dir / "out" / "ledger.json").read_text())
+        self.assertEqual((ledger["dry_run"], ledger["model_calls"], ledger["snapshot"]["sha256"]), (True, 0, sha))
+        self.write_approval(2.5, comparisons=["r3p"], source_snapshot=True, snapshot_from_run=123,
+                            snapshot_sha256="0" * 64, dry_run=True)
+        with mock.patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "1"}), self.assertRaises(SystemExit):
+            run_eval.paid(args)                                               # wrong hash: refused
+
+    def test_refresh_rules(self):
+        self.write_approval(2.5, comparison="r3p", source_snapshot=True, snapshot_store="refresh")
+        with self.assertRaises(SystemExit):
+            run_eval.load_approval(str(self.approval))                       # refresh needs a source run
+        self.write_approval(2.5, comparison="r3p", source_snapshot=True, snapshot_store="refresh",
+                            snapshot_from_run=5, snapshot_sha256="a" * 64)
+        self.assertEqual(run_eval.load_approval(str(self.approval))["snapshot_store"], "refresh")
+
+
+class NewsStoreCaptureTest(unittest.TestCase):
+    def test_store_history_survives_save_and_load(self):
+        snap = SourceSnapshot({}, frozen_at=AT, extras={"news_store": {"items": [{"id": "x", "ts": AT - 5}]}})
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "s.json.gz"
+            snap.save(p)
+            self.assertEqual(SourceSnapshot.load(p).extras["news_store"]["items"][0]["id"], "x")
+        old = SourceSnapshot({}, frozen_at=AT)                                # older snapshots: no extras
+        self.assertEqual(old.extras, {})
+
+    def test_frozen_run_reads_the_captured_history(self):
+        src = (pathlib.Path(run_eval.__file__)).read_text()
+        self.assertIn('stored = (snap.extras.get("news_store") or {}).get("items") or []', src)
+        wf = (pathlib.Path(run_eval.__file__).parent.parent / ".github" / "workflows" / "b1-eval.yml").read_text()
+        self.assertIn("NEWS_UPSTASH_REST_TOKEN: ${{ secrets.NEWS_UPSTASH_READ_TOKEN }}", wf)   # read-only in eval
 
 
 class FrozenRunTest(HarnessTestCase):

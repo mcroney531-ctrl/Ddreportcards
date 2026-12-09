@@ -46,6 +46,18 @@ log = logging.getLogger("gm.news")
 
 RETENTION_DAYS = 21
 COLLECT_INTERVAL_SECONDS = 30 * 60
+# Hard ceiling on store commands per collection. A normal run needs about
+# 12 plus 2 per new item; hitting the ceiling stops the run's writes.
+MAX_COMMANDS_PER_RUN = 150
+LOCK_SECONDS = 5 * 60
+# A feed that fails this many runs in a row is a persistent failure.
+PERSISTENT_FAILURES = 3
+# Publication freshness is separate from fetch health: a feed can be read
+# fine and simply have published nothing new. Informational only.
+STALE_PUBLICATION_HOURS = 48
+# A gap between runs longer than this is recorded as a missed collection.
+GAP_SECONDS = 2 * COLLECT_INTERVAL_SECONDS + 10 * 60
+RUN_KEY = "_run"
 READ_CACHE_SECONDS = 10 * 60
 FETCH_TIMEOUT_SECONDS = 10.0
 SUMMARY_MAX = 400
@@ -208,21 +220,82 @@ class MemoryNewsStore:
     def get_health(self) -> dict:
         return dict(self.health)
 
+    # Same lifecycle as RedisNewsStore; nothing to lock or budget in memory.
+    def begin_run(self, now: float, max_commands: int = MAX_COMMANDS_PER_RUN) -> bool:
+        return True
+
+    def end_run(self, now: float) -> None:
+        pass
+
+    def commands_used(self) -> int:
+        return 0
+
+
+class CommandBudgetExceeded(Exception):
+    pass
+
 
 class RedisNewsStore:
     """Upstash (or any Redis) through a cmd(*args) callable, like IntelStore."""
 
     def __init__(self, cmd) -> None:
-        self.cmd = cmd
+        self._raw = cmd
+        self._used = 0
+        self._limit = None
+        self._known = None
+        self._lock_token = None
+
+    def cmd(self, *args):
+        if self._limit is not None and self._used >= self._limit:
+            raise CommandBudgetExceeded(f"{self._limit} commands")
+        self._used += 1
+        return self._raw(*args)
+
+    def commands_used(self) -> int:
+        return self._used
+
+    # A collection is begin_run / add per feed / end_run. begin_run takes a
+    # store-wide lock (so a scheduled job and anything else can't overlap),
+    # starts the command budget, and reads the known item ids once, so add()
+    # writes only items the store doesn't already have.
+    def begin_run(self, now: float, max_commands: int = MAX_COMMANDS_PER_RUN) -> bool:
+        self._used, self._limit = 0, max_commands
+        token = hashlib.sha1(f"{now}-{os.getpid()}-{threading.get_ident()}".encode()).hexdigest()[:16]
+        if not self.cmd("SET", f"{PREFIX}lock", token, "NX", "EX", LOCK_SECONDS):
+            return False
+        self._lock_token = token
+        cutoff = now - RETENTION_DAYS * 86400
+        self._known = set(self.cmd("ZRANGEBYSCORE", f"{PREFIX}index", cutoff, "+inf") or [])
+        return True
+
+    def end_run(self, now: float) -> None:
+        try:
+            self.cmd("ZREMRANGEBYSCORE", f"{PREFIX}index", "-inf", now - RETENTION_DAYS * 86400)
+        finally:
+            if self._lock_token:
+                try:
+                    if self._raw("GET", f"{PREFIX}lock") == self._lock_token:   # outside the budget
+                        self._raw("DEL", f"{PREFIX}lock")
+                except Exception:  # noqa: BLE001 - the lock expires on its own
+                    pass
+            self._lock_token, self._known, self._limit = None, None, None
 
     def add(self, items: list[dict], now: float) -> int:
         new = 0
         ttl = (RETENTION_DAYS + 1) * 86400
+        cutoff = now - RETENTION_DAYS * 86400
+        seen = set()
         for i in items:
+            if i["ts"] < cutoff or i["id"] in seen or (self._known is not None and i["id"] in self._known):
+                continue
+            seen.add(i["id"])
             if self.cmd("SET", f"{PREFIX}item:{i['id']}", json.dumps(i), "NX", "EX", ttl):
                 self.cmd("ZADD", f"{PREFIX}index", "NX", i["ts"], i["id"])
                 new += 1
-        self.cmd("ZREMRANGEBYSCORE", f"{PREFIX}index", "-inf", now - RETENTION_DAYS * 86400)
+            if self._known is not None:
+                self._known.add(i["id"])
+        if self._known is None:                       # used outside a run (tests, one-off)
+            self.cmd("ZREMRANGEBYSCORE", f"{PREFIX}index", "-inf", cutoff)
         return new
 
     def recent(self, since: float) -> list[dict]:
@@ -264,8 +337,10 @@ def store():
         return _store
     with _store_lock:
         if _store is None:
-            url = (os.environ.get("GM_UPSTASH_REST_URL") or "").rstrip("/")
-            token = os.environ.get("GM_UPSTASH_REST_TOKEN") or ""
+            # A dedicated database for news, never the production one that
+            # holds the spend budget and League Intel. No fallback.
+            url = (os.environ.get("NEWS_UPSTASH_REST_URL") or "").rstrip("/")
+            token = os.environ.get("NEWS_UPSTASH_REST_TOKEN") or ""
             if not url or not token:
                 return None
             from intel_store import UpstashTransport  # same REST client, separate instance
@@ -283,7 +358,8 @@ def _set_store_for_tests(s) -> None:
 _collect_lock = threading.Lock()
 
 
-def collect(target=None, feeds=FEEDS, fetch=fetch_feed, now: float | None = None) -> dict:
+def collect(target=None, feeds=FEEDS, fetch=fetch_feed, now: float | None = None,
+            max_commands: int = MAX_COMMANDS_PER_RUN) -> dict:
     """Fetch every feed once and store new items. Never raises. Returns a
     per-feed summary (counts and error types only).
 
@@ -294,34 +370,80 @@ def collect(target=None, feeds=FEEDS, fetch=fetch_feed, now: float | None = None
     if not _collect_lock.acquire(blocking=False):
         return {"skipped": "collection already running"}
     try:
-        return _collect(target, feeds, fetch, now)
+        return _collect(target, feeds, fetch, now, max_commands)
     finally:
         _collect_lock.release()
 
 
-def _collect(target, feeds, fetch, now):
+def _collect(target, feeds, fetch, now, max_commands=MAX_COMMANDS_PER_RUN):
     target = target if target is not None else store()
     now = now_fn() if now is None else now
     summary = {}
     if target is None:
         return {"skipped": "store not configured"}
-    for name, url in feeds:
-        key = f"{name} {url.split('?')[-1] if '?' in url else ''}".strip()
-        rec = {"url": url, "attempted_at": int(now)}
+    try:
+        if not target.begin_run(now, max_commands):
+            return {"skipped": "another collection holds the store lock"}
+    except Exception as exc:  # noqa: BLE001
+        return {"skipped": f"store unavailable ({type(exc).__name__})"}
+    try:
         try:
-            items = parse_feed(fetch(url), name)
-            new = target.add(items, now)
-            rec.update(ok=True, items=len(items), new=new,
-                       newest=max((i["published"] for i in items), default=None))
-        except Exception as exc:  # noqa: BLE001 — one bad feed never stops the rest
-            rec.update(ok=False, error=type(exc).__name__)
+            prev = target.get_health()
+        except Exception:  # noqa: BLE001
+            prev = {}
+        for name, url in feeds:
+            key = f"{name} {url.split('?')[-1] if '?' in url else ''}".strip()
+            before = prev.get(key) or {}
+            rec = {"url": url, "attempted_at": int(now), "last_success_at": before.get("last_success_at"),
+                   "newest_ts": before.get("newest_ts")}
+            try:
+                items = parse_feed(fetch(url), name)
+            except Exception as exc:  # noqa: BLE001 — one bad feed never stops the rest
+                rec.update(ok=False, error=type(exc).__name__,
+                           consecutive_failures=int(before.get("consecutive_failures") or 0) + 1)
+                items = None
+            if items is not None:
+                rec.update(ok=True, items=len(items), consecutive_failures=0, last_success_at=int(now),
+                           newest_ts=max([i["ts"] for i in items] + [before.get("newest_ts") or 0]) or None)
+                try:
+                    rec["new"] = target.add(items, now)
+                except CommandBudgetExceeded:
+                    rec.update(new=None, store_error="command budget exhausted")
+                except Exception as exc:  # noqa: BLE001 - fetched fine; the store failed
+                    rec.update(new=None, store_error=type(exc).__name__)
+            # Freshness of what the feed publishes, kept apart from fetch health.
+            age = (now - rec["newest_ts"]) / 3600 if rec.get("newest_ts") else None
+            rec["publication_age_hours"] = round(age, 1) if age is not None else None
+            rec["publication_stale"] = bool(age is not None and age > STALE_PUBLICATION_HOURS)
+            rec["persistent_failure"] = rec["consecutive_failures"] >= PERSISTENT_FAILURES
+            try:
+                target.set_health(key, rec)
+            except Exception:  # noqa: BLE001
+                pass
+            summary[key] = {k: rec.get(k) for k in ("ok", "items", "new", "error", "store_error",
+                                                    "consecutive_failures", "persistent_failure",
+                                                    "publication_age_hours", "publication_stale")}
+        # Missed collections: the gap since the previous run.
+        last = (prev.get(RUN_KEY) or {})
+        gap = now - last["at"] if last.get("at") else None
+        gaps = list(last.get("recent_gaps") or [])
+        if gap is not None and gap > GAP_SECONDS:
+            gaps = (gaps + [{"from": int(last["at"]), "to": int(now), "minutes": int(gap // 60)}])[-20:]
+        run = {"at": int(now), "seconds_since_previous": int(gap) if gap is not None else None,
+               "gap_detected": bool(gap is not None and gap > GAP_SECONDS), "recent_gaps": gaps,
+               "commands_used": target.commands_used()}
         try:
-            target.set_health(key, rec)
+            target.set_health(RUN_KEY, run)
         except Exception:  # noqa: BLE001
             pass
-        summary[key] = {k: rec.get(k) for k in ("ok", "items", "new", "error")}
+        summary[RUN_KEY] = {k: run[k] for k in ("seconds_since_previous", "gap_detected", "commands_used")}
+    finally:
+        try:
+            target.end_run(now)
+        except Exception:  # noqa: BLE001
+            pass
     log.info("news_collect %s", json.dumps({k: (v.get("new") if v.get("ok") else v.get("error"))
-                                             for k, v in summary.items()}))
+                                             for k, v in summary.items() if k != RUN_KEY}))
     return summary
 
 

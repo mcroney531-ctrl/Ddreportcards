@@ -37,7 +37,9 @@ ROSTER = {"owner": "me", "players": [{"player_id": "1", "name": "QB One", "dynas
 GOOD = {"players": [
     {"name": "QB One", "sleeper_id": "1", "side": "user_gives", "weight": "deciding",
      "evidence_refs": [{"call": "p1", "path": "season"}],
-     "outlook": "7.1 yards per attempt with a 16% sack rate and 632 yards.", "trajectory": "mixed"},
+     "outlook": "7.1 yards per attempt with a 16% sack rate and 632 yards.", "trajectory": "mixed",
+     "outlook_drivers": [{"driver": "Efficient when protected, but sacked too often", "direction": "unclear",
+                          "evidence_refs": [{"call": "p1", "path": "season.sack_rate_pct"}]}]},
     {"name": "WR Two", "sleeper_id": "2", "side": "user_gets", "weight": "secondary",
      "evidence_refs": [{"call": "p1", "path": "recent.games[0].line.passingYards"}],
      "why_secondary": "A depth piece; the QB's 267-yard game is what moves this."}]}
@@ -194,7 +196,7 @@ class BudgetTest(LoopCase):
 class RepairTest(LoopCase):
     def test_one_repair_then_failures_are_surfaced_to_judgment(self):
         bad = {"players": [{"name": "QB One", "weight": "deciding", "evidence_refs": [{"call": "zz", "path": "a"}],
-                            "outlook": "8.4 YPA", "trajectory": "stable"}]}
+                            "outlook": "8.4 YPA on tape", "trajectory": "stable"}]}
         c = Script(msg(("begin_evaluation", {"players": ["QB One"], "kind": "trade"}, "b1")),
                    msg(("get_player_profile", {"sleeper_id": "1"}, "p1")),
                    msg(("submit_assessment", bad, "s1")),
@@ -203,8 +205,9 @@ class RepairTest(LoopCase):
         out = self.run_loop(c)
         w = out["workflow"]
         self.assertEqual(c.calls[3]["tool_choice"], {"type": "tool", "name": "submit_assessment"})
-        self.assertEqual(w["validation_failures"], ["unknown_call", "number_not_in_evidence"])
-        self.assertEqual(w["validation_failures_after_repair"], ["unknown_call", "number_not_in_evidence"])
+        codes = ["unknown_call", "missing_outlook_driver", "unavailable_source_cited"]
+        self.assertEqual(w["validation_failures"], codes)
+        self.assertEqual(w["validation_failures_after_repair"], codes)
         self.assertFalse(w["assessment_valid"])
         note = c.calls[4]["messages"][-1]["content"][-1]["text"]
         self.assertIn("did not pass validation", note)
@@ -212,13 +215,13 @@ class RepairTest(LoopCase):
         self.assertEqual(w["phase_calls"]["repair"], 1)
 
     def test_a_repaired_assessment_is_valid(self):
-        bad = {"players": [GOOD["players"][0] | {"outlook": "9.9 YPA"}]}
+        bad = {"players": [GOOD["players"][0] | {"outlook_drivers": []}]}
         c = Script(msg(("begin_evaluation", {"players": ["QB One"], "kind": "trade"}, "b1")),
                    msg(("get_player_profile", {"sleeper_id": "1"}, "p1")),
                    msg(("submit_assessment", bad, "s1")),
                    msg(("submit_assessment", {"players": GOOD["players"][:1]}, "s2")), msg("ok"))
         w = self.run_loop(c)["workflow"]
-        self.assertEqual(w["validation_failures"], ["number_not_in_evidence"])
+        self.assertEqual(w["validation_failures"], ["missing_outlook_driver"])
         self.assertEqual(w["validation_failures_after_repair"], [])
         self.assertTrue(w["assessment_valid"])
 
@@ -237,26 +240,78 @@ class ValidateTest(unittest.TestCase):
         sec = {"players": [{"name": "A", "weight": "secondary", "evidence_refs": []}]}
         self.assertEqual(self.codes(sec), ["no_deciding_player", "missing_why_secondary", "secondary_without_evidence"])
         dec = {"players": [{"name": "A", "weight": "deciding", "evidence_refs": []}]}
-        self.assertEqual(self.codes(dec), ["missing_outlook", "missing_trajectory", "missing_evidence"])
+        self.assertEqual(self.codes(dec), ["missing_outlook", "missing_trajectory", "missing_evidence",
+                                           "missing_outlook_driver"])
+        bad_driver = GOOD["players"][0] | {"outlook_drivers": [{"driver": "x", "direction": "up", "evidence_refs": []}]}
+        self.assertEqual(self.codes({"players": [bad_driver]}), ["malformed_driver", "driver_without_evidence"])
 
     def test_refs_must_resolve_in_this_turns_results(self):
         p = GOOD["players"][0]
         self.assertEqual(self.codes({"players": [p | {"evidence_refs": [{"call": "p9", "path": "season"}]}]}),
-                         ["unknown_call", "number_not_in_evidence", "number_not_in_evidence", "number_not_in_evidence"])
+                         ["unknown_call"])
         self.assertIn("bad_path", self.codes({"players": [p | {"evidence_refs": [{"call": "p1", "path": "season.qbr"}]}]}))
         self.assertEqual(r.resolve_path(PROFILE, "recent.games[0].line.passingYards"), 267.0)
         self.assertEqual(r.resolve_path(PROFILE, "$.season.yards_per_attempt"), 7.1)
         with self.assertRaises(KeyError):
             r.resolve_path(PROFILE, "recent.games[5]")
 
-    def test_numbers_match_within_rounding_and_ordinals_are_ignored(self):
-        base = GOOD["players"][0]
-        ok = base | {"outlook": "About 7 yards, 7.1 per attempt, 16.0% sacks, in 2026 over 3 starts, week 9."}
-        self.assertEqual(self.codes({"players": [ok]}), [])
-        self.assertEqual(self.codes({"players": [base | {"outlook": "7.2 per attempt"}]}), ["number_not_in_evidence"])
-        self.assertEqual(self.codes({"players": [base | {"outlook": "a 21% sack rate"}]}), ["number_not_in_evidence"])
-        self.assertEqual(r.numbers_to_check("3 starts in 2026, 17 sacks, 7.1 YPA, 16%"),
-                         [(17.0, 0, False), (7.1, 1, False), (16.0, 0, True)])
+    def test_prose_numbers_are_not_policed_but_counted(self):
+        p = GOOD["players"][0] | {"outlook": "Roughly 8.4 a throw since week 10, a 21% sack rate."}
+        self.assertEqual(self.codes({"players": [p]}), [])                 # reasoning with numbers is fine
+        self.assertEqual(r.untraced_numbers({"players": [p]}, self.RES), 2)  # instrumentation only
+
+    def test_calculations_are_checked_by_recomputing(self):
+        base = {"players": GOOD["players"][:1]}
+        ok = [{"label": "yards per game", "operation": "ratio",
+               "operands": [{"call": "p1", "path": "season.passingYards"}, {"constant": 4, "why": "games with stats"}],
+               "result": 158.0},
+              {"label": "share", "operation": "percent",
+               "operands": [{"call": "p1", "path": "recent.games[0].line.passingYards"},
+                            {"call": "p1", "path": "season.passingYards"}], "result": 42.2},
+              {"label": "gap", "operation": "difference",
+               "operands": [{"call": "p1", "path": "season.passingYards"},
+                            {"call": "p1", "path": "recent.games[0].line.passingYards"}], "result": 365}]
+        self.assertEqual(self.codes(base | {"calculations": ok}), [])
+        wrong = [ok[0] | {"result": 170.0}]
+        self.assertEqual(self.codes(base | {"calculations": wrong}), ["calculation_mismatch"])
+        unsourced = [ok[0] | {"operands": [{"constant": 632}, {"constant": 4, "why": "games"}]}]
+        self.assertEqual(self.codes(base | {"calculations": unsourced}), ["bad_operand"])
+        not_num = [ok[0] | {"operands": [{"call": "p1", "path": "recent.games[0].line"}, {"constant": 4, "why": "g"}]}]
+        self.assertEqual(self.codes(base | {"calculations": not_num}), ["operand_not_numeric"])
+        # A derived figure in prose that a calculation backs is traced.
+        p = GOOD["players"][0] | {"outlook": "about 158.0 yards a game"}
+        self.assertEqual(r.untraced_numbers({"players": [p], "calculations": ok}, self.RES), 0)
+
+    def test_a_return_from_injury_can_be_named_as_a_driver(self):
+        harvey = {"season": {"targets_per_game": 4.7, "catch_rate_pct": 90.9},
+                  "recent": {"games": [{"status": "played"}, {"status": "no_record"}, {"status": "no_record"},
+                                       {"status": "played", "line": {"receptions": 5.0, "receivingYards": 49.0}}]},
+                  "health": {"injury_status": None}}
+        a = {"players": [{"name": "RB", "weight": "deciding", "outlook": "Back from IR with his receiving role intact.",
+                          "trajectory": "improving", "evidence_refs": [{"call": "h1", "path": "season"}],
+                          "outlook_drivers": [{"driver": "Returned from IR and caught all 5 targets in his first game back",
+                                               "direction": "raises",
+                                               "evidence_refs": [{"call": "h1", "path": "recent.games[3].line"},
+                                                                 {"call": "h1", "path": "health"}]}]}]}
+        self.assertEqual([f["code"] for f in r.validate_assessment(a, {"h1": harvey})], [])
+
+    def test_film_and_snaps_cannot_be_cited_but_their_absence_can_be_stated(self):
+        cited = GOOD["players"][0] | {"outlook": "The tape shows a struggling rookie."}
+        self.assertIn("unavailable_source_cited", self.codes({"players": [cited]}))
+        snaps = GOOD["players"][0] | {"outlook": "He played 40 snaps."}
+        self.assertIn("unavailable_source_cited", self.codes({"players": [snaps]}))
+        absent = GOOD["players"][0] | {"outlook": "Without film or snap data, the box score is all we have."}
+        self.assertEqual(self.codes({"players": [absent]}), [])
+        self.assertEqual(self.codes({"players": GOOD["players"][:1], "limits": ["No film or snap counts."]}), [])
+
+    def test_partner_read_needs_roster_or_standings_evidence(self):
+        base = {"players": GOOD["players"][:1]}
+        self.assertEqual(self.codes(base | {"partner": "none"}), [])
+        self.assertEqual(self.codes(base | {"partner": {"read": "He is contending and needs a QB"}}),
+                         ["partner_without_evidence"])
+        res = dict(self.RES, r1={"players": [{"position": "QB"}]})
+        ok = base | {"partner": {"read": "Thin at QB", "evidence_refs": [{"call": "r1", "path": "players"}]}}
+        self.assertEqual([f["code"] for f in r.validate_assessment(ok, res)], [])
 
     def test_market_language_is_kept_out_of_football_fields(self):
         p = GOOD["players"][0] | {"outlook": "Market has him at 7.1 dynasty value."}
