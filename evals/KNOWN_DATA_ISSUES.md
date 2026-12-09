@@ -10,10 +10,11 @@ R1′/R2/R3 experiment, so every rung reads the same tools. Both arms of each co
    - The tool has no notion of starts, depth role or inactive status, so models read `games_played` as starts.
    - `get_player_profile` replaces this with per-game status from the team schedule (`played` / `no_stats` / `no_record`, plus `involved`).
 2. **`ESPNQBRating` isn't a rating.** Its values run into the hundreds and thousands (Nix's season value: 2754) and it sits next to the real `QBRating` and `QBR`. No r1-1 answer quoted it, but it is a trap.
-3. **Season totals carry no draft capital.** Draft round and pick appear in no legacy tool's output, so a model can only get them from memory. The profile returns `identity.draft`.
+3. **`totalOffensivePlays` counts plays credited to the player, not snaps or game length.** In r1-2 the baseline read Rudolph's 16 plays in a 15-attempt start as "a very short outing… rotation or a short leash". No legacy tool returns snaps.
+4. **Season totals carry no draft capital.** Draft round and pick appear in no legacy tool's output, so a model can only get them from memory. The profile returns `identity.draft`.
 
 ## get_team_roster
-4. **Stale Sleeper entries listed as "Active" without a depth order.** The Pittsburgh QB list in r1-1 included long-retired players. Only entries with a `depth_chart_order` reflect the current depth chart. The profile's position group uses the depth chart only.
+5. **Stale Sleeper entries listed as "Active" without a depth order.** The Pittsburgh QB list in r1-1 included long-retired players. Only entries with a `depth_chart_order` reflect the current depth chart. The profile's position group uses the depth chart only.
 
 ## App news block (production behaviour, not a tool defect)
-5. **Every turn's news block carries `[your roster]` headlines,** and models sometimes volunteer them off-topic. In r1-1, an unrelated injury update was added to a Nix/Mendoza follow-up. This is grounded, so it isn't a fabrication. It is a relevance issue for the follow-up behaviour work.
+6. **Every turn's news block carries `[your roster]` headlines,** and models sometimes volunteer them off-topic. In r1-1, an unrelated injury update was added to a Nix/Mendoza follow-up. This is grounded, so it isn't a fabrication. It is a relevance issue for the follow-up behaviour work.
