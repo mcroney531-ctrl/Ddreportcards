@@ -8,8 +8,10 @@ NEWS_UPSTASH_REST_URL / NEWS_UPSTASH_REST_TOKEN and nothing else.
 Prints counts only (CI logs are public). Exit status:
   0  collected (warnings for stale publication or a detected gap are
      printed as GitHub annotations, not failures)
-  1  a persistent feed failure, the command budget was exhausted, or the
-     store was unreachable: the job fails, so GitHub notifies the owner
+  1  a persistent feed failure, the command budget was exhausted, a
+     bookkeeping step (health write, run record, prune, lock release)
+     failed, or the store was unreachable: the job fails, so GitHub
+     notifies the owner
   2  not configured
 """
 from __future__ import annotations
@@ -48,7 +50,10 @@ def main() -> int:
         print(f"::error::persistent feed failures: {', '.join(failing)}")
     if store_errors:
         print(f"::error::store write failures: {', '.join(store_errors)}")
-    return 1 if failing or store_errors else 0
+    bookkeeping = run.get("bookkeeping_errors") or []
+    if bookkeeping:
+        print(f"::error::bookkeeping failures: {'; '.join(bookkeeping)}")
+    return 1 if failing or store_errors or bookkeeping else 0
 
 
 if __name__ == "__main__":

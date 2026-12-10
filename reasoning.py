@@ -107,10 +107,12 @@ SUBMIT_ASSESSMENT_TOOL = {
         "- weight 'secondary': needs why_secondary and at least one evidence_ref showing why he matters less.\n"
         "- evidence_refs point at this turn's tool results: {call: the tool_use id, path: a JSON path in that "
         "result}, e.g. 'season.yards_per_attempt', 'recent.games[5].line', 'role.position_group[0]'.\n"
-        "- Derived figures are welcome. Put each in calculations with its operands as evidence_refs (or a "
-        "stated constant) and the result; they are checked by recomputing. Numbers in prose aren't policed.\n"
-        "- partner: your read of the other manager, with evidence_refs to the roster or standings it rests on, "
-        "or 'none'.\n"
+        "- Derived figures are welcome. Put each in calculations: operands are evidence_refs, the label of an "
+        "earlier calculation ({calc: label}), or a unit constant (1, 10, 100, 1000) with a why. Every "
+        "statistical input (counts, games, attempts) must come from evidence, never typed in. Results are "
+        "checked by recomputing. Numbers in prose aren't policed.\n"
+        "- partner: 'none', or {read, evidence_refs} citing the other manager's roster from this turn "
+        "(get_roster_football for his team). Standings in your context can inform it but can't be cited.\n"
         "- limits: what you couldn't establish (for example, there is no film or snap data; box scores aren't "
         "tape). Don't cite film, tape or snap counts as evidence.\n"
         "Checked for structure and consistency only; whether the football judgment is sound is not checked."),
@@ -144,17 +146,21 @@ SUBMIT_ASSESSMENT_TOOL = {
                 "properties": {
                     "label": {"type": "string"},
                     "operation": {"type": "string", "enum": OPERATIONS},
-                    "operands": {"type": "array", "items": {
+                    "operands": {"type": "array", "minItems": 1, "items": {
                         "type": "object",
                         "properties": {"call": {"type": "string"}, "path": {"type": "string"},
-                                       "constant": {"type": "number"}, "why": {"type": "string"}}}},
+                                       "calc": {"type": "string", "description": "label of an earlier calculation"},
+                                       "constant": {"type": "number", "enum": [1, 10, 100, 1000]},
+                                       "why": {"type": "string"}}}},
                     "result": {"type": "number"},
                 },
                 "required": ["label", "operation", "operands", "result"]}},
-            "partner": {"anyOf": [{"type": "string"}, {
-                "type": "object", "properties": {"read": {"type": "string"},
-                                                 "evidence_refs": {"type": "array", "items": _REF}},
-                "required": ["read"]}]},
+            "partner": {"anyOf": [
+                {"type": "string", "enum": ["none"]},
+                {"type": "object", "additionalProperties": False,
+                 "properties": {"read": {"type": "string"},
+                                "evidence_refs": {"type": "array", "items": _REF, "minItems": 1}},
+                 "required": ["read", "evidence_refs"]}]},
             "limits": {"type": "array", "items": {"type": "string"}},
         },
         "required": ["players"],
@@ -249,7 +255,12 @@ def _matches(v: float, dec: int, pct: bool, leaves: list[float]) -> bool:
 
 
 # ── validation ───────────────────────────────────────────────────────────────
-def validate_assessment(a: dict, results: dict, user_roster_ids: set | None = None) -> list[dict]:
+PARTNER_EVIDENCE_TOOLS = {"get_roster_football", "get_roster"}
+UNIT_CONSTANTS = {1.0, 10.0, 100.0, 1000.0}
+
+
+def validate_assessment(a: dict, results: dict, user_roster_ids: set | None = None,
+                        calls: dict | None = None, user_owner: str | None = None) -> list[dict]:
     """Structure and factual consistency, not reasoning quality. results maps
     this turn's tool_use ids to the (stripped) results the model saw. Each
     failure is {code, player, detail}; codes are public-safe, details aren't."""
@@ -308,14 +319,16 @@ def validate_assessment(a: dict, results: dict, user_roster_ids: set | None = No
             if (side == "user_gives") != mine:
                 fail("direction_mismatch", i,
                      f"{who}: side {side!r} but he is {'on' if mine else 'not on'} the user's roster")
-    for k, c in enumerate(a.get("calculations") or []):
-        _check_calculation(c, k, results, fail)
-    partner = a.get("partner")
-    if isinstance(partner, dict) and (partner.get("read") or "").strip().lower() not in ("", "none"):
-        if not partner.get("evidence_refs"):
-            fail("partner_without_evidence", None, "the partner read cites no roster or standings evidence")
-        for ref in partner.get("evidence_refs") or []:
-            _check_ref(ref, results, fail, None, "partner")
+    calcs = a.get("calculations")
+    if calcs is not None and not isinstance(calcs, list):
+        fail("bad_calculation", None, "calculations must be a list")
+        calcs = []
+    done = {}
+    for k, c in enumerate(calcs or []):
+        v = _check_calculation(c, k, results, fail, done)
+        if v is not None:
+            done[(c.get("label") or "").strip()] = v
+    _check_partner(a.get("partner", None), "partner" in a, results, fail, calls, user_owner)
     return fails
 
 
@@ -329,16 +342,55 @@ def cites_unavailable_source(text: str) -> bool:
     return bool(_SOURCE.search(_NEGATED.sub("", text or "")))
 
 
+def _check_partner(partner, present, results, fail, calls, user_owner):
+    """'none', or a structured read citing the other manager's roster.
+    Arbitrary strings and evidence from unrelated tools don't pass."""
+    if not present or partner == "none":
+        return
+    if not isinstance(partner, dict):
+        fail("partner_unstructured", None, "partner must be 'none' or {read, evidence_refs}")
+        return
+    if not (partner.get("read") or "").strip() or partner.get("read", "").strip().lower() == "none":
+        fail("partner_unstructured", None, "partner.read is empty; use 'none' instead")
+        return
+    refs = partner.get("evidence_refs") or []
+    if not refs:
+        fail("partner_without_evidence", None, "the partner read cites no roster evidence")
+        return
+    appropriate = 0
+    for ref in refs:
+        if _check_ref(ref, results, fail, None, "partner") is _MISSING:
+            continue
+        name, inp = (calls or {}).get((ref or {}).get("call"), (None, {}))
+        if name not in PARTNER_EVIDENCE_TOOLS:
+            fail("partner_evidence_not_roster", None,
+                 f"partner evidence {ref.get('call')!r} comes from {name or 'an unknown tool'}, not a roster")
+            continue
+        owner = str((inp or {}).get("owner") or "").strip().lower()
+        if user_owner and owner == user_owner.strip().lower():
+            fail("partner_evidence_is_own_roster", None, "partner evidence cites the user's own roster")
+            continue
+        appropriate += 1
+    if not appropriate:
+        fail("partner_without_roster", None, "the partner read needs at least one cite of the partner's roster")
+
+
+_MISSING = object()
+
+
 def _check_ref(ref, results, fail, i, who):
-    call, path = (ref or {}).get("call"), (ref or {}).get("path", "")
+    if not isinstance(ref, dict):
+        fail("bad_ref", i, f"{who}: an evidence reference must be {{call, path}}")
+        return _MISSING
+    call, path = ref.get("call"), ref.get("path", "")
     if call not in results:
         fail("unknown_call", i, f"{who}: evidence call {call!r} isn't a tool result from this turn")
-        return None
+        return _MISSING
     try:
         return resolve_path(results[call], path)
     except KeyError:
         fail("bad_path", i, f"{who}: path {path!r} isn't in the result of {call}")
-        return None
+        return _MISSING
 
 
 def _decimals(x: float) -> int:
@@ -361,37 +413,76 @@ def compute(operation: str, values: list[float]):
     return a / b * (100 if operation == "percent" else 1)
 
 
-def _check_calculation(c, k, results, fail):
-    label = (c or {}).get("label") or f"calculation {k}"
-    op = (c or {}).get("operation")
+def _finite_number(v) -> bool:
+    import math
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _check_calculation(c, k, results, fail, done=None):
+    """Recompute one calculation. Returns its value when it checks out, else
+    None after recording why. Every operand is evidence, an earlier
+    calculation, or a unit constant (1, 10, 100, 1000); statistical inputs
+    typed in as constants are refused."""
+    if not isinstance(c, dict):
+        fail("bad_calculation", None, f"calculation {k} must be an object")
+        return None
+    label = (c.get("label") or "").strip() or f"calculation {k}"
+    op = c.get("operation")
     if op not in OPERATIONS:
         fail("bad_calculation", None, f"{label}: operation must be one of {OPERATIONS}")
-        return
+        return None
+    operands = c.get("operands")
+    if not isinstance(operands, list) or not operands:
+        fail("bad_calculation", None, f"{label}: no operands")
+        return None
     values = []
-    for o in c.get("operands") or []:
+    for o in operands:
+        if not isinstance(o, dict):
+            fail("bad_operand", None, f"{label}: each operand must be an object")
+            return None
         if "constant" in o:
-            if not isinstance(o["constant"], (int, float)) or not (o.get("why") or "").strip():
-                fail("bad_operand", None, f"{label}: a constant operand needs a number and a why")
-                return
-            values.append(float(o["constant"]))
+            v = o["constant"]
+            if not _finite_number(v):
+                fail("bad_operand", None, f"{label}: constant must be a finite number")
+                return None
+            if float(v) not in UNIT_CONSTANTS:
+                fail("statistical_input_as_constant", None,
+                     f"{label}: {v} was typed in; statistical inputs must come from evidence "
+                     "(only 1, 10, 100 or 1000 as unit constants)")
+                return None
+            if not (o.get("why") or "").strip():
+                fail("bad_operand", None, f"{label}: a unit constant needs a why")
+                return None
+            values.append(float(v))
+            continue
+        if "calc" in o:
+            prior = (done or {}).get((o.get("calc") or "").strip())
+            if prior is None:
+                fail("bad_operand", None, f"{label}: no earlier valid calculation named {o.get('calc')!r}")
+                return None
+            values.append(prior)
             continue
         v = _check_ref(o, results, fail, None, label)
-        if isinstance(v, bool) or not isinstance(v, (int, float)):
-            if v is not None:
-                fail("operand_not_numeric", None, f"{label}: {o.get('path')!r} isn't a number")
-            return
+        if v is _MISSING:
+            return None
+        if not _finite_number(v):
+            fail("operand_not_numeric", None,
+                 f"{label}: {o.get('path')!r} is {'null' if v is None else type(v).__name__}, not a finite number")
+            return None
         values.append(float(v))
     got = compute(op, values)
     if got is None:
         fail("bad_calculation", None, f"{label}: {op} can't be computed from {len(values)} operand(s)")
-        return
+        return None
     result = c.get("result")
-    if not isinstance(result, (int, float)):
-        fail("bad_calculation", None, f"{label}: result must be a number")
-        return
+    if not _finite_number(result):
+        fail("bad_calculation", None, f"{label}: result must be a finite number")
+        return None
     tol = max(0.5 * 10 ** -_decimals(result), abs(got) * 0.005) + 1e-9
     if abs(got - float(result)) > tol:
         fail("calculation_mismatch", None, f"{label}: {op} of the operands is {got:.4g}, not {result}")
+        return None
+    return float(result)
 
 
 def untraced_numbers(a: dict, results: dict) -> int:
@@ -466,9 +557,12 @@ def _earlier_market(messages) -> bool:
 
 
 async def run_reasoning_loop(*, model: str, max_tokens: int, system: str, messages: list, client, execute_tool,
-                             tools: list | None = None, user_roster_ids=None, player_names=None) -> dict:
+                             tools: list | None = None, user_roster_ids=None, player_names=None,
+                             user_owner: str | None = None) -> dict:
     import api
     tools = api.CHAT_TOOLS if tools is None else tools
+    if user_owner is None:
+        user_owner = api.LEAGUE.get("my_display_name")
     by_name = {t["name"]: t for t in tools}
     ordinary_tools = tools + [BEGIN_EVALUATION_TOOL]
     research_tools = [FIND_PLAYER_TOOL, ROSTER_FOOTBALL_TOOL] + \
@@ -481,6 +575,7 @@ async def run_reasoning_loop(*, model: str, max_tokens: int, system: str, messag
              "assessment_valid": None, "validation_failures": [], "validation_failures_after_repair": [],
              "players": 0, "secondary_share": None, "likely_missed_evaluation": False}
     results: dict = {}           # tool_use id -> result as the model saw it
+    calls_meta: dict = {}        # tool_use id -> (tool name as called, its input)
     phase = "ordinary"
     research_left = judgment_left = 0
     repaired = False
@@ -500,6 +595,7 @@ async def run_reasoning_loop(*, model: str, max_tokens: int, system: str, messag
         content = []
         for b, r in pairs:
             results[b.id] = r
+            calls_meta[b.id] = (b.name, b.input if isinstance(b.input, dict) else {})
             item = {"type": "tool_result", "tool_use_id": b.id, "content": json.dumps(r)}
             if isinstance(r, dict) and r.get("_is_error"):
                 item = {"type": "tool_result", "tool_use_id": b.id, "content": r["message"], "is_error": True}
@@ -611,7 +707,7 @@ async def run_reasoning_loop(*, model: str, max_tokens: int, system: str, messag
         if phase == "assess":
             resp, sub = pending
             a = sub.input if isinstance(sub.input, dict) else {}
-            fails = validate_assessment(a, results, user_roster_ids)
+            fails = validate_assessment(a, results, user_roster_ids, calls=calls_meta, user_owner=user_owner)
             players = [p for p in (a.get("players") or []) if isinstance(p, dict)]
             trace["players"] = len(players)
             trace["outlook_drivers"] = sum(len(p.get("outlook_drivers") or []) for p in players)

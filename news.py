@@ -46,8 +46,13 @@ log = logging.getLogger("gm.news")
 
 RETENTION_DAYS = 21
 COLLECT_INTERVAL_SECONDS = 30 * 60
-# Hard ceiling on store commands per collection. A normal run needs about
-# 12 plus 2 per new item; hitting the ceiling stops the run's writes.
+# Hard ceiling on store commands per collection, everything counted:
+#   lock acquire (1) + known-ids read (1) + previous-health read (1)
+#   + one atomic write-and-index per new item (1 each)
+#   + one health write per feed + the run record (1) + index prune (1)
+#   + ownership-checked lock release (1).
+# Bookkeeping is reserved up front, so item writes stop early enough that
+# the health records, prune and release always fit under the ceiling.
 MAX_COMMANDS_PER_RUN = 150
 LOCK_SECONDS = 5 * 60
 # A feed that fails this many runs in a row is a persistent failure.
@@ -221,11 +226,11 @@ class MemoryNewsStore:
         return dict(self.health)
 
     # Same lifecycle as RedisNewsStore; nothing to lock or budget in memory.
-    def begin_run(self, now: float, max_commands: int = MAX_COMMANDS_PER_RUN) -> bool:
+    def begin_run(self, now: float, max_commands: int = MAX_COMMANDS_PER_RUN, reserve: int = 0) -> bool:
         return True
 
-    def end_run(self, now: float) -> None:
-        pass
+    def end_run(self, now: float) -> list[str]:
+        return []
 
     def commands_used(self) -> int:
         return 0
@@ -235,6 +240,19 @@ class CommandBudgetExceeded(Exception):
     pass
 
 
+# One atomic step per item: write it if absent, and index it either way. A
+# run interrupted after the write can't leave an item unindexed, and an item
+# an older version wrote without its index entry is repaired the next time
+# it's seen in a feed.
+_WRITE_AND_INDEX = (
+    "local new = redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2]) "
+    "redis.call('ZADD', KEYS[2], 'NX', ARGV[3], ARGV[4]) "
+    "if new then return 1 else return 0 end")
+# Release the lock only if this run still owns it, atomically.
+_RELEASE_LOCK = (
+    "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end")
+
+
 class RedisNewsStore:
     """Upstash (or any Redis) through a cmd(*args) callable, like IntelStore."""
 
@@ -242,6 +260,7 @@ class RedisNewsStore:
         self._raw = cmd
         self._used = 0
         self._limit = None
+        self._item_limit = None
         self._known = None
         self._lock_token = None
 
@@ -258,8 +277,11 @@ class RedisNewsStore:
     # store-wide lock (so a scheduled job and anything else can't overlap),
     # starts the command budget, and reads the known item ids once, so add()
     # writes only items the store doesn't already have.
-    def begin_run(self, now: float, max_commands: int = MAX_COMMANDS_PER_RUN) -> bool:
+    def begin_run(self, now: float, max_commands: int = MAX_COMMANDS_PER_RUN, reserve: int = 0) -> bool:
+        """reserve: commands kept back for this run's bookkeeping (health
+        writes, run record, prune, release)."""
         self._used, self._limit = 0, max_commands
+        self._item_limit = max(0, max_commands - reserve)
         token = hashlib.sha1(f"{now}-{os.getpid()}-{threading.get_ident()}".encode()).hexdigest()[:16]
         if not self.cmd("SET", f"{PREFIX}lock", token, "NX", "EX", LOCK_SECONDS):
             return False
@@ -268,17 +290,21 @@ class RedisNewsStore:
         self._known = set(self.cmd("ZRANGEBYSCORE", f"{PREFIX}index", cutoff, "+inf") or [])
         return True
 
-    def end_run(self, now: float) -> None:
+    def end_run(self, now: float) -> list[str]:
+        """Prune and release. Returns the bookkeeping steps that failed, so
+        the caller can surface them instead of losing them."""
+        errors = []
         try:
             self.cmd("ZREMRANGEBYSCORE", f"{PREFIX}index", "-inf", now - RETENTION_DAYS * 86400)
-        finally:
-            if self._lock_token:
-                try:
-                    if self._raw("GET", f"{PREFIX}lock") == self._lock_token:   # outside the budget
-                        self._raw("DEL", f"{PREFIX}lock")
-                except Exception:  # noqa: BLE001 - the lock expires on its own
-                    pass
-            self._lock_token, self._known, self._limit = None, None, None
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"prune: {type(exc).__name__}")
+        if self._lock_token:
+            try:
+                self.cmd("EVAL", _RELEASE_LOCK, 1, f"{PREFIX}lock", self._lock_token)
+            except Exception as exc:  # noqa: BLE001 - it still expires after LOCK_SECONDS
+                errors.append(f"lock release: {type(exc).__name__}")
+        self._lock_token, self._known, self._limit, self._item_limit = None, None, None, None
+        return errors
 
     def add(self, items: list[dict], now: float) -> int:
         new = 0
@@ -289,8 +315,13 @@ class RedisNewsStore:
             if i["ts"] < cutoff or i["id"] in seen or (self._known is not None and i["id"] in self._known):
                 continue
             seen.add(i["id"])
-            if self.cmd("SET", f"{PREFIX}item:{i['id']}", json.dumps(i), "NX", "EX", ttl):
-                self.cmd("ZADD", f"{PREFIX}index", "NX", i["ts"], i["id"])
+            if self._item_limit is not None and self._used >= self._item_limit:
+                # Out of item budget: stop cleanly. Unwritten items aren't
+                # marked known, so the next run (whose known set comes from
+                # the index) writes them.
+                raise CommandBudgetExceeded(f"{self._item_limit} item commands")
+            if self.cmd("EVAL", _WRITE_AND_INDEX, 2, f"{PREFIX}item:{i['id']}", f"{PREFIX}index",
+                        json.dumps(i), ttl, i["ts"], i["id"]):
                 new += 1
             if self._known is not None:
                 self._known.add(i["id"])
@@ -381,16 +412,21 @@ def _collect(target, feeds, fetch, now, max_commands=MAX_COMMANDS_PER_RUN):
     summary = {}
     if target is None:
         return {"skipped": "store not configured"}
+    # Bookkeeping kept back from item writes: previous-health read, a health
+    # write per feed, the run record, the prune and the release.
+    reserve = 1 + len(feeds) + 1 + 1 + 1
+    bookkeeping_errors: list[str] = []
     try:
-        if not target.begin_run(now, max_commands):
+        if not target.begin_run(now, max_commands, reserve):
             return {"skipped": "another collection holds the store lock"}
     except Exception as exc:  # noqa: BLE001
         return {"skipped": f"store unavailable ({type(exc).__name__})"}
     try:
         try:
             prev = target.get_health()
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             prev = {}
+            bookkeeping_errors.append(f"health read: {type(exc).__name__}")
         for name, url in feeds:
             key = f"{name} {url.split('?')[-1] if '?' in url else ''}".strip()
             before = prev.get(key) or {}
@@ -418,8 +454,8 @@ def _collect(target, feeds, fetch, now, max_commands=MAX_COMMANDS_PER_RUN):
             rec["persistent_failure"] = rec["consecutive_failures"] >= PERSISTENT_FAILURES
             try:
                 target.set_health(key, rec)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                bookkeeping_errors.append(f"health write ({key}): {type(exc).__name__}")
             summary[key] = {k: rec.get(k) for k in ("ok", "items", "new", "error", "store_error",
                                                     "consecutive_failures", "persistent_failure",
                                                     "publication_age_hours", "publication_stale")}
@@ -434,14 +470,17 @@ def _collect(target, feeds, fetch, now, max_commands=MAX_COMMANDS_PER_RUN):
                "commands_used": target.commands_used()}
         try:
             target.set_health(RUN_KEY, run)
-        except Exception:  # noqa: BLE001
-            pass
-        summary[RUN_KEY] = {k: run[k] for k in ("seconds_since_previous", "gap_detected", "commands_used")}
+        except Exception as exc:  # noqa: BLE001
+            bookkeeping_errors.append(f"run record: {type(exc).__name__}")
+        summary[RUN_KEY] = {k: run[k] for k in ("seconds_since_previous", "gap_detected")}
     finally:
         try:
-            target.end_run(now)
-        except Exception:  # noqa: BLE001
-            pass
+            bookkeeping_errors += target.end_run(now) or []
+        except Exception as exc:  # noqa: BLE001
+            bookkeeping_errors.append(f"end of run: {type(exc).__name__}")
+        summary.setdefault(RUN_KEY, {})
+        summary[RUN_KEY]["commands_used"] = target.commands_used()
+        summary[RUN_KEY]["bookkeeping_errors"] = bookkeeping_errors
     log.info("news_collect %s", json.dumps({k: (v.get("new") if v.get("ok") else v.get("error"))
                                              for k, v in summary.items() if k != RUN_KEY}))
     return summary

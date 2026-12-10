@@ -227,16 +227,58 @@ class CollectorSafeguardsTest(unittest.TestCase):
         self.calls.clear()
         news.collect(self.s, feeds=[("CBS", "https://c")], fetch=self.feed(*[f"Item {i}" for i in range(41)]),
                      now=NOW + 1800)
-        self.assertEqual(self.calls.count("SET"), 2)                        # the lock and the one new item
-        self.assertEqual(self.calls.count("ZADD"), 1)
+        self.assertEqual(self.calls.count("SET"), 1)                        # the lock
+        self.assertEqual(self.calls.count("EVAL"), 2)                       # the one new item, the release
+        self.assertNotIn("ZADD", self.calls)                                # indexing is inside the atomic write
         self.assertLess(len(self.calls), 15)
 
-    def test_command_budget_stops_writes_and_reports_it(self):
+    def indexed_and_stored(self):
+        idx = set(self.redis("ZRANGE", f"{news.PREFIX}index", 0, -1) or [])
+        keys = {k.split("item:")[1] for k in self.redis("KEYS", f"{news.PREFIX}item:*") or []}
+        return idx, keys
+
+    def test_command_budget_stops_writes_reports_it_and_never_orphans(self):
         out = news.collect(self.s, feeds=[("CBS", "https://c")], fetch=self.feed(*[f"I{i}" for i in range(50)]),
                            now=NOW, max_commands=20)
         self.assertEqual(out["CBS"]["store_error"], "command budget exhausted")
         self.assertTrue(out["CBS"]["ok"])                                    # the fetch itself was fine
-        self.assertLessEqual(self.calls.count("SET"), 20)
+        self.assertLessEqual(len(self.calls), 20)                            # hard ceiling, everything counted
+        self.assertEqual(out[news.RUN_KEY]["bookkeeping_errors"], [])        # reserve kept health/prune/release
+        self.assertIsNone(self.redis("GET", f"{news.PREFIX}lock"))
+        idx, keys = self.indexed_and_stored()
+        self.assertEqual(idx, keys)                                          # nothing stored without its index entry
+
+    def test_initial_backlog_drains_across_runs_under_the_cap(self):
+        titles = [f"Story {i}" for i in range(200)]
+        first = news.collect(self.s, feeds=[("CBS", "https://c")], fetch=self.feed(*titles), now=NOW)
+        n1 = first["CBS"]["new"] or len(self.indexed_and_stored()[0])
+        self.assertLess(n1, 200)
+        for k in range(1, 4):
+            news.collect(self.s, feeds=[("CBS", "https://c")], fetch=self.feed(*titles), now=NOW + k * 1800)
+        idx, keys = self.indexed_and_stored()
+        self.assertEqual(len(idx), 200)
+        self.assertEqual(idx, keys)
+
+    def test_an_item_stored_without_its_index_entry_is_repaired(self):
+        it = news.parse_feed(self.feed("Orphan")("x"), "CBS")[0]
+        self.redis("SET", f"{news.PREFIX}item:{it['id']}", json.dumps(it), "EX", 3600)   # the old failure mode
+        news.collect(self.s, feeds=[("CBS", "https://c")], fetch=self.feed("Orphan"), now=NOW)
+        self.assertIn(it["id"], self.indexed_and_stored()[0])
+
+    def test_lock_release_only_removes_this_runs_lock(self):
+        self.assertTrue(self.s.begin_run(NOW, reserve=3))
+        self.redis("SET", f"{news.PREFIX}lock", "someone-else", "EX", 60)   # e.g. ours expired and was retaken
+        self.assertEqual(self.s.end_run(NOW), [])
+        self.assertEqual(self.redis("GET", f"{news.PREFIX}lock"), "someone-else")
+
+    def test_bookkeeping_failures_are_visible(self):
+        class BadHealth(news.RedisNewsStore):
+            def set_health(self, feed, record):
+                raise ConnectionError("x")
+        out = news.collect(BadHealth(self.redis), feeds=[("CBS", "https://c")], fetch=self.feed("A"), now=NOW)
+        errs = out[news.RUN_KEY]["bookkeeping_errors"]
+        self.assertTrue(any(e.startswith("health write") for e in errs))
+        self.assertTrue(any(e.startswith("run record") for e in errs))
 
     def test_runs_never_overlap_across_processes(self):
         self.redis("SET", f"{news.PREFIX}lock", "someone-else", "EX", 60)
@@ -308,11 +350,14 @@ class ScheduledJobTest(unittest.TestCase):
             self.assertEqual(mod.main(), 2)
         ok = {"CBS": {"ok": True, "persistent_failure": False}, news.RUN_KEY: {"gap_detected": True}}
         bad = {"CBS": {"ok": False, "persistent_failure": True}, news.RUN_KEY: {}}
+        books = {"CBS": {"ok": True}, news.RUN_KEY: {"bookkeeping_errors": ["lock release: ConnectError"]}}
         with mock.patch.dict(os.environ, env), mock.patch("builtins.print"):
             with mock.patch.object(news, "collect", return_value=ok):
                 self.assertEqual(mod.main(), 0)                              # a gap is a warning
             with mock.patch.object(news, "collect", return_value=bad):
                 self.assertEqual(mod.main(), 1)                              # persistent failure fails the job
+            with mock.patch.object(news, "collect", return_value=books):
+                self.assertEqual(mod.main(), 1)                              # so does a bookkeeping failure
             with mock.patch.object(news, "collect", return_value={"skipped": "store unavailable (ConnectError)"}):
                 self.assertEqual(mod.main(), 1)
 

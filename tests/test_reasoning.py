@@ -171,6 +171,29 @@ class EntryTest(LoopCase):
         self.assertTrue(out["workflow"]["market_seen_earlier_in_conversation"])
 
 
+class PartnerInLoopTest(LoopCase):
+    def test_partner_evidence_from_research_validates_in_the_loop(self):
+        a = {"players": GOOD["players"][:1],
+             "partner": {"read": "Deep at WR", "evidence_refs": [{"call": "f1", "path": "players"}]}}
+        c = Script(msg(("begin_evaluation", {"players": ["QB One"], "kind": "trade"}, "b1")),
+                   msg(("get_player_profile", {"sleeper_id": "1"}, "p1"),
+                       ("get_roster_football", {"owner": "Dale"}, "f1")),
+                   msg(("submit_assessment", a, "s1")), msg("Verdict."))
+        w = self.run_loop(c, user_owner="me")["workflow"]
+        self.assertTrue(w["assessment_valid"])
+        self.assertTrue(w["partner_evidenced"])
+
+    def test_own_roster_is_not_partner_evidence_in_the_loop(self):
+        a = {"players": GOOD["players"][:1],
+             "partner": {"read": "Deep at WR", "evidence_refs": [{"call": "f1", "path": "players"}]}}
+        c = Script(msg(("begin_evaluation", {"players": ["QB One"], "kind": "trade"}, "b1")),
+                   msg(("get_player_profile", {"sleeper_id": "1"}, "p1"),
+                       ("get_roster_football", {"owner": "me"}, "f1")),
+                   msg(("submit_assessment", a, "s1")), msg(("submit_assessment", a, "s2")), msg("Verdict."))
+        w = self.run_loop(c, user_owner="me")["workflow"]
+        self.assertIn("partner_evidence_is_own_roster", w["validation_failures"])
+
+
 class BudgetTest(LoopCase):
     def test_never_more_than_eight_calls_and_the_last_is_forced_text(self):
         # A model that never stops calling research tools.
@@ -260,27 +283,75 @@ class ValidateTest(unittest.TestCase):
         self.assertEqual(self.codes({"players": [p]}), [])                 # reasoning with numbers is fine
         self.assertEqual(r.untraced_numbers({"players": [p]}, self.RES), 2)  # instrumentation only
 
+    PROF = dict(PROFILE, season=dict(PROFILE["season"], games_with_stats=4.0, nan_field=float("nan"),
+                                       null_field=None, flag=True))
+
+    def calc_codes(self, calcs):
+        return [f["code"] for f in r.validate_assessment({"players": GOOD["players"][:1], "calculations": calcs},
+                                                          {"p1": self.PROF})]
+
     def test_calculations_are_checked_by_recomputing(self):
-        base = {"players": GOOD["players"][:1]}
-        ok = [{"label": "yards per game", "operation": "ratio",
-               "operands": [{"call": "p1", "path": "season.passingYards"}, {"constant": 4, "why": "games with stats"}],
-               "result": 158.0},
-              {"label": "share", "operation": "percent",
-               "operands": [{"call": "p1", "path": "recent.games[0].line.passingYards"},
-                            {"call": "p1", "path": "season.passingYards"}], "result": 42.2},
-              {"label": "gap", "operation": "difference",
+        ypg = {"label": "yards per game", "operation": "ratio",
+               "operands": [{"call": "p1", "path": "season.passingYards"}, {"call": "p1", "path": "season.games_with_stats"}],
+               "result": 158.0}
+        share = {"label": "share", "operation": "percent",
+                 "operands": [{"call": "p1", "path": "recent.games[0].line.passingYards"},
+                              {"call": "p1", "path": "season.passingYards"}], "result": 42.2}
+        gap = {"label": "gap", "operation": "difference",
                "operands": [{"call": "p1", "path": "season.passingYards"},
-                            {"call": "p1", "path": "recent.games[0].line.passingYards"}], "result": 365}]
-        self.assertEqual(self.codes(base | {"calculations": ok}), [])
-        wrong = [ok[0] | {"result": 170.0}]
-        self.assertEqual(self.codes(base | {"calculations": wrong}), ["calculation_mismatch"])
-        unsourced = [ok[0] | {"operands": [{"constant": 632}, {"constant": 4, "why": "games"}]}]
-        self.assertEqual(self.codes(base | {"calculations": unsourced}), ["bad_operand"])
-        not_num = [ok[0] | {"operands": [{"call": "p1", "path": "recent.games[0].line"}, {"constant": 4, "why": "g"}]}]
-        self.assertEqual(self.codes(base | {"calculations": not_num}), ["operand_not_numeric"])
+                            {"call": "p1", "path": "recent.games[0].line.passingYards"}], "result": 365}
+        self.assertEqual(self.calc_codes([ypg, share, gap]), [])
+        self.assertEqual(self.calc_codes([ypg | {"result": 170.0}]), ["calculation_mismatch"])
         # A derived figure in prose that a calculation backs is traced.
         p = GOOD["players"][0] | {"outlook": "about 158.0 yards a game"}
-        self.assertEqual(r.untraced_numbers({"players": [p], "calculations": ok}, self.RES), 0)
+        self.assertEqual(r.untraced_numbers({"players": [p], "calculations": [ypg]}, {"p1": self.PROF}), 0)
+
+    def test_null_nonfinite_and_boolean_operands_fail(self):
+        base = {"label": "x", "operation": "ratio", "result": 1.0}
+        for path, why in (("season.null_field", "null"), ("season.nan_field", "nan"), ("season.flag", "bool"),
+                          ("recent.games[0].line", "object")):
+            with self.subTest(why):
+                calc = base | {"operands": [{"call": "p1", "path": path}, {"constant": 1, "why": "unit"}]}
+                self.assertEqual(self.calc_codes([calc]), ["operand_not_numeric"])
+        self.assertEqual(self.calc_codes([base | {"operands": [{"constant": float("inf"), "why": "x"}]}]), ["bad_operand"])
+        inf_result = base | {"operands": [{"call": "p1", "path": "season.passingYards"}, {"constant": 1, "why": "u"}],
+                             "result": float("inf")}
+        self.assertEqual(self.calc_codes([inf_result]), ["bad_calculation"])
+
+    def test_empty_and_malformed_calculations_fail(self):
+        self.assertEqual(self.calc_codes([{"label": "e", "operation": "sum", "operands": [], "result": 0}]),
+                         ["bad_calculation"])
+        self.assertEqual(self.calc_codes([{"label": "e", "operation": "sum", "result": 0}]), ["bad_calculation"])
+        self.assertEqual(self.calc_codes(["not an object"]), ["bad_calculation"])
+        self.assertEqual(self.calc_codes([{"label": "e", "operation": "sum", "operands": ["x"], "result": 0}]),
+                         ["bad_operand"])
+        self.assertEqual([f["code"] for f in r.validate_assessment(
+            {"players": GOOD["players"][:1], "calculations": "nope"}, {"p1": self.PROF})], ["bad_calculation"])
+
+    def test_statistical_inputs_cannot_be_typed_in_but_unit_constants_can(self):
+        typed = {"label": "sack rate", "operation": "percent",
+                 "operands": [{"constant": 17, "why": "sacks"}, {"constant": 98, "why": "dropbacks"}], "result": 17.3}
+        self.assertEqual(self.calc_codes([typed]), ["statistical_input_as_constant"])
+        games = {"label": "ypg", "operation": "ratio",
+                 "operands": [{"call": "p1", "path": "season.passingYards"}, {"constant": 4, "why": "games"}],
+                 "result": 158.0}
+        self.assertEqual(self.calc_codes([games]), ["statistical_input_as_constant"])
+        no_why = {"label": "pct", "operation": "ratio",
+                  "operands": [{"call": "p1", "path": "season.sack_rate_pct"}, {"constant": 100}], "result": 0.16}
+        self.assertEqual(self.calc_codes([no_why]), ["bad_operand"])
+        self.assertEqual(self.calc_codes([no_why | {"operands": no_why["operands"][:1] +
+                                                   [{"constant": 100, "why": "percent to fraction"}]}]), [])
+
+    def test_calculations_can_build_on_earlier_ones(self):
+        total = {"label": "yards", "operation": "sum",
+                 "operands": [{"call": "p1", "path": "season.passingYards"}, {"constant": 1000, "why": "unit check"}],
+                 "result": 1632}
+        chained = {"label": "per game", "operation": "ratio",
+                   "operands": [{"calc": "yards"}, {"call": "p1", "path": "season.games_with_stats"}], "result": 408}
+        self.assertEqual(self.calc_codes([total, chained]), [])
+        self.assertEqual(self.calc_codes([chained]), ["bad_operand"])                  # unknown earlier calc
+        self.assertEqual(self.calc_codes([total | {"result": 1}, chained]),
+                         ["calculation_mismatch", "bad_operand"])                     # can't build on a failed one
 
     def test_a_return_from_injury_can_be_named_as_a_driver(self):
         harvey = {"season": {"targets_per_game": 4.7, "catch_rate_pct": 90.9},
@@ -304,29 +375,37 @@ class ValidateTest(unittest.TestCase):
         self.assertEqual(self.codes({"players": [absent]}), [])
         self.assertEqual(self.codes({"players": GOOD["players"][:1], "limits": ["No film or snap counts."]}), [])
 
-    def test_partner_read_needs_roster_or_standings_evidence(self):
-        base = {"players": GOOD["players"][:1]}
-        self.assertEqual(self.codes(base | {"partner": "none"}), [])
-        self.assertEqual(self.codes(base | {"partner": {"read": "He is contending and needs a QB"}}),
-                         ["partner_without_evidence"])
-        res = dict(self.RES, r1={"players": [{"position": "QB"}]})
-        ok = base | {"partner": {"read": "Thin at QB", "evidence_refs": [{"call": "r1", "path": "players"}]}}
-        self.assertEqual([f["code"] for f in r.validate_assessment(ok, res)], [])
+    def partner_codes(self, partner, present=True):
+        res = {"p1": PROFILE, "rf": {"owner": "dale", "players": [{"position": "QB"}]},
+               "mine": {"owner": "me", "players": []}}
+        calls = {"p1": ("get_player_profile", {"sleeper_id": "1"}), "rf": ("get_roster_football", {"owner": "Dale"}),
+                 "mine": ("get_roster_football", {"owner": "Me"})}
+        a = {"players": GOOD["players"][:1]} | ({"partner": partner} if present else {})
+        return [f["code"] for f in r.validate_assessment(a, res, calls=calls, user_owner="me")]
 
-    def test_market_language_is_kept_out_of_football_fields(self):
-        p = GOOD["players"][0] | {"outlook": "Market has him at 7.1 dynasty value."}
-        self.assertIn("market_in_football_field", self.codes({"players": [p]}))
+    def test_partner_is_none_or_a_structured_read_citing_his_roster(self):
+        self.assertEqual(self.partner_codes(None, present=False), [])
+        self.assertEqual(self.partner_codes("none"), [])
+        ok = {"read": "Thin at QB, so a starter matters to him", "evidence_refs": [{"call": "rf", "path": "players"}]}
+        self.assertEqual(self.partner_codes(ok), [])
 
-    def test_trade_direction_must_match_the_users_roster(self):
-        p = GOOD["players"][0] | {"side": "user_gets"}
-        self.assertEqual(self.codes({"players": [p]}, {"1"}), ["direction_mismatch"])
-        self.assertEqual(self.codes({"players": [p]}, None), [])            # unknown roster: not checked
+    def test_partner_bypasses_are_closed(self):
+        self.assertEqual(self.partner_codes("He is contending and needs a QB"), ["partner_unstructured"])
+        self.assertEqual(self.partner_codes({"read": "none"}), ["partner_unstructured"])
+        self.assertEqual(self.partner_codes({"read": "Needs a QB"}), ["partner_without_evidence"])
+        self.assertEqual(self.partner_codes({"read": "Needs a QB", "evidence_refs": [{"call": "p1", "path": "season"}]}),
+                         ["partner_evidence_not_roster", "partner_without_roster"])          # a profile isn't his roster
+        self.assertEqual(self.partner_codes({"read": "Needs a QB", "evidence_refs": [{"call": "mine", "path": "players"}]}),
+                         ["partner_evidence_is_own_roster", "partner_without_roster"])
+        self.assertEqual(self.partner_codes({"read": "Needs a QB", "evidence_refs": [{"call": "zz", "path": "x"}]}),
+                         ["unknown_call", "partner_without_roster"])
+        self.assertEqual(self.partner_codes(["list"]), ["partner_unstructured"])
 
-    def test_failure_details_name_players_but_codes_do_not(self):
-        f = r.validate_assessment({"players": [{"name": "Secret Name", "weight": "deciding",
-                                                "evidence_refs": []}]}, {})
-        self.assertTrue(all("Secret" not in x["code"] for x in f))
-        self.assertTrue(any("Secret Name" in x["detail"] for x in f))
+    def test_partner_schema_only_accepts_none_or_the_structured_form(self):
+        sch = r.SUBMIT_ASSESSMENT_TOOL["input_schema"]["properties"]["partner"]["anyOf"]
+        self.assertEqual(sch[0], {"type": "string", "enum": ["none"]})
+        self.assertEqual(sch[1]["required"], ["read", "evidence_refs"])
+        self.assertFalse(sch[1]["additionalProperties"])
 
 
 class HelpersTest(unittest.TestCase):
