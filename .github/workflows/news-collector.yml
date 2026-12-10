@@ -1,0 +1,41 @@
+# Experimental news collector: one collection every 30 minutes.
+#
+# Inactive until BOTH are true:
+#   1. this file is on the default branch (GitHub runs scheduled workflows
+#      only from there), and
+#   2. the repository variable NEWS_COLLECTOR_ENABLED is "true".
+# Writes only to the dedicated news database (secrets NEWS_UPSTASH_REST_URL
+# and NEWS_UPSTASH_REST_TOKEN), never the production one. No model calls.
+# Runs never overlap (concurrency group plus a store-side lock). A
+# persistent feed failure, an exhausted command budget or an unreachable
+# store fails the job, which notifies the owner.
+name: news-collector
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: news-collector
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    if: vars.NEWS_COLLECTOR_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Install (httpx only)
+        run: pip install "httpx==0.28.1"
+      - name: Collect
+        env:
+          NEWS_UPSTASH_REST_URL: ${{ secrets.NEWS_UPSTASH_REST_URL }}
+          NEWS_UPSTASH_REST_TOKEN: ${{ secrets.NEWS_UPSTASH_REST_TOKEN }}
+        run: python scripts/collect_news.py
