@@ -1,0 +1,18 @@
+{
+ "run_id": "r3-dry-2",
+ "approved_by": "owner and GPT review (in chat): free implementation and readiness checks for R3'; no paid runs",
+ "approved_on": "2026-12-10",
+ "dry_run": true,
+ "comparisons": ["r3p", "r1a2"],
+ "source_snapshot": true,
+ "snapshot_from_run": 48231249139,
+ "snapshot_sha256": "1f1ea1099fa087ed8868c878c4471cf67c099df933c5681e20950793123ae9cb",
+ "variants": ["baseline", "candidate"],
+ "cases_file": "evals/cases_b1.json",
+ "case_ids": ["T1", "F1"],
+ "intel_file": "evals/eval_intel_b1.json",
+ "cap_usd_per_variant": 2.5,
+ "cap_usd_total": 10,
+ "retries": "none",
+ "scope": "DRY RUN, no model calls: verify the rotated result keys end to end (CI seals, both private keys open) on the corrected implementation; preflight, fetch and decrypt the Dec 9 snapshot, verify its sha256, frozen app capture, pre-dispatch checks. Stops before any model client is created."
+}
