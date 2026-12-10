@@ -263,7 +263,16 @@ class PublicArtifactSafetyTest(unittest.TestCase):
     """The repo is public: paid outputs leave the runner only sealed."""
     ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-    def test_roundtrip_seal_deletes_plaintext_and_only_the_private_key_opens_it(self):
+    def _keys(self, d, names):
+        import subprocess
+        (d / "evals" / "keys").mkdir(parents=True)
+        for n in names:
+            subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+                            "-out", str(d / f"{n}.pem")], check=True, capture_output=True)
+            subprocess.run(["openssl", "pkey", "-in", str(d / f"{n}.pem"), "-pubout",
+                            "-out", str(d / "evals" / "keys" / f"{n}.pub.pem")], check=True, capture_output=True)
+
+    def test_roundtrip_any_recipient_key_opens_it_and_plaintext_is_deleted(self):
         import shutil
         import subprocess
         with tempfile.TemporaryDirectory() as d:
@@ -271,10 +280,9 @@ class PublicArtifactSafetyTest(unittest.TestCase):
             (d / "evals").mkdir()
             for f in ("seal_results.sh", "unseal_results.sh"):
                 shutil.copy(self.ROOT / "evals" / f, d / "evals" / f)
+            self._keys(d, ["review", "recovery"])
             subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
-                            "-out", str(d / "priv.pem")], check=True, capture_output=True)
-            subprocess.run(["openssl", "pkey", "-in", str(d / "priv.pem"), "-pubout",
-                            "-out", str(d / "evals" / "results_pubkey.pem")], check=True, capture_output=True)
+                            "-out", str(d / "stranger.pem")], check=True, capture_output=True)
             plain = d / "paid"
             plain.mkdir()
             (plain / "transcripts.candidate.json").write_text('{"reply": "ROSTER-SECRET-MARKER"}')
@@ -283,18 +291,34 @@ class PublicArtifactSafetyTest(unittest.TestCase):
                            check=True, capture_output=True)
             self.assertFalse(plain.exists())
             self.assertEqual(sorted(p.name for p in (d / "up").iterdir()),
-                             ["ledger.json", "results.key.enc", "results.tgz.enc"])
+                             ["ledger.json", "recipients.json", "results.key.recovery.enc", "results.key.review.enc",
+                              "results.tgz.enc"])
             for p in (d / "up").iterdir():
                 self.assertNotIn(b"ROSTER-SECRET-MARKER", p.read_bytes())
-            subprocess.run(["bash", str(d / "evals" / "unseal_results.sh"), str(d / "priv.pem"), str(d / "up"),
-                            str(d / "out")], check=True, capture_output=True)
-            self.assertIn("ROSTER-SECRET-MARKER", (d / "out" / "transcripts.candidate.json").read_text())
+            for n in ("review", "recovery"):
+                with self.subTest(n):
+                    subprocess.run(["bash", str(d / "evals" / "unseal_results.sh"), str(d / f"{n}.pem"), str(d / "up"),
+                                    str(d / f"out-{n}")], check=True, capture_output=True)
+                    self.assertIn("ROSTER-SECRET-MARKER", (d / f"out-{n}" / "transcripts.candidate.json").read_text())
+            bad = subprocess.run(["bash", str(d / "evals" / "unseal_results.sh"), str(d / "stranger.pem"),
+                                  str(d / "up"), str(d / "out-x")], capture_output=True, text=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("not a recipient", bad.stderr)
 
-    def test_only_a_public_key_is_committed(self):
-        pub = (self.ROOT / "evals" / "results_pubkey.pem").read_text()
-        self.assertIn("BEGIN PUBLIC KEY", pub)
+    def test_only_public_keys_are_committed_and_documented(self):
+        import subprocess
+        pubs = sorted((self.ROOT / "evals" / "keys").glob("*.pub.pem"))
+        self.assertEqual([p.name for p in pubs], ["recovery.pub.pem", "review.pub.pem"])
+        doc = (self.ROOT / "evals" / "KEYS.md").read_text()
+        for p in pubs:
+            self.assertIn("BEGIN PUBLIC KEY", p.read_text())
+            der = subprocess.run(["openssl", "pkey", "-pubin", "-in", str(p), "-outform", "DER"],
+                                 check=True, capture_output=True).stdout
+            self.assertIn(hashlib.sha256(der).hexdigest(), doc)              # fingerprint documented
+        self.assertFalse((self.ROOT / "evals" / "results_pubkey.pem").exists())   # the lost key's pair is retired
         for p in self.ROOT.rglob("*"):
-            if p.is_file() and ".git" not in p.parts and p.suffix in (".pem", ".key", ".txt", ".json", ".py", ".sh", ".yml"):
+            if p.is_file() and ".git" not in p.parts and p.suffix in (".pem", ".key", ".txt", ".json", ".py", ".sh",
+                                                                       ".yml", ".md"):
                 with self.subTest(str(p.relative_to(self.ROOT))):
                     self.assertNotIn("PRIVATE " + "KEY-----", p.read_text(errors="ignore"))
 

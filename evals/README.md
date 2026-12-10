@@ -99,7 +99,7 @@ The partner is "Dale", a synthetic name (`evals/eval_intel_b1.json`). An approva
 
 **What the ledger records.** Spend, tokens and the tool-cache summary, plus per turn: model rounds, tool calls, whether the 5-round limit was hit, whether there was no final text, seconds, and dollars. It never records case text.
 
-**Sealing.** Results are sealed to a new key (`evals/results_pubkey.pem`), rotated for B1. Its private half stays in the Claude session's scratchpad. Bundles sealed for Phase A still need the owner's Phase A key.
+**Sealing.** Results are sealed to every public key in `evals/keys/` (a review key and an owner-held recovery key), so either private key opens them. See `evals/KEYS.md` for fingerprints, recovery and rotation, and for the B1 key lost on 2026-12-10.
 
 Example approval (tranche 1: the trade only):
 
